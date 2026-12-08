@@ -4,7 +4,7 @@
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Coding](https://img.shields.io/badge/code-100%25%20Web%20Coding-7c5cff.svg)
-![Release](https://img.shields.io/badge/release-v1.0.0-success.svg)
+![Release](https://img.shields.io/badge/release-v1.4.0-success.svg)
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3ddc84.svg)
 
 <p align="center">
@@ -23,9 +23,14 @@
 
 ## 版本说明
 
-- **GitHub Release：`v1.0.0`**（首个公开发布标签）
-- **测试构建：`AstrBotLite-1.7.266.apk`**（内部迭代号 1.7.266 / versionCode 436）
-- `1.x` 是开发期的内部版本号，`1.0.0` 是面向 GitHub 的首个发布标签；两者指向同一份测试构建。
+- **GitHub Release：`v1.4.0`**（当前发布标签）
+- **测试构建：`AstrBotLite-1.4.0.apk`**（内部迭代号 1.7.412 / versionCode 586）
+- `1.x` 是开发期的内部版本号，`1.4.0` 是面向 GitHub 的发布标签；两者指向同一份构建。
+
+v1.4.0 主要变化：
+
+- **插件 WebUI 离线化**：插件安装 / 转换时即生成"适配副本"（改写 viewport、外链转本地、去焦点环等），页面离线可交互，**不再运行时改动插件原文件**
+- **WebUI 交互增强**：右上角新增"退出"按钮；虚拟指针（蓝球）可上下左右移动，到达屏幕边缘后小步缓慢滚动页面，长按持续滚动，向上滚到页面顶部时焦点自动转到退出按钮
 
 > 这是测试版本，功能和接口仍可能变化。升级前请备份机器人配置与插件数据。
 
@@ -48,6 +53,7 @@
   - 支持 `@filter.command` / `command_group` / 别名 / `regex` / `event_message_type`
   - 支持 `on_llm_request` / `on_llm_response` / `on_agent_done` / `on_decorating_result` 钩子
   - 支持插件自带 `skills/`（SKILL.md）与 WebUI 视图页面
+  - 插件 WebUI 在安装 / 转换时生成离线适配副本（viewport 适配、外链转本地），配合顶部退出按钮与虚拟指针（蓝球）边缘滚动，适配电视 / 遥控器操作
   - 支持交互按钮 `ActionRow` / `Button`（QQ markdown + keyboard）
 - **消息能力**：文本、图片、语音、视频、文件、引用图片；`/撤回` 撤回机器人上一条消息
 - **插件市场**：AstrBot 插件市场镜像 + 本地插件安装 / 卸载 / 配置
@@ -56,7 +62,7 @@
 
 ## 安装
 
-1. 到 [Releases](../../releases) 下载 `AstrBotLite-1.7.266.apk`
+1. 到 [Releases](https://github.com/Piannow/AstrBotLite/releases/latest) 下载 `AstrBotLite-1.4.0.apk`
 2. 在 Android 7.0+ 设备上安装（需要允许“安装未知来源应用”）
 3. 打开 App，按向导填写 QQ 机器人 AppID / Secret、AI 接口地址与密钥
 4. 在「插件」页安装需要的 AstrBot 插件
