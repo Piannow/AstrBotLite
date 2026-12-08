@@ -14,6 +14,7 @@ import com.astrbot.lite.core.PythonRuntime
 import com.astrbot.lite.core.Storage
 import com.astrbot.lite.core.TempMedia
 import com.astrbot.lite.core.ThoughtEngine
+import com.astrbot.lite.core.WebBrowser
 
 class App : Application() {
     override fun onCreate() {
@@ -37,9 +38,13 @@ class App : Application() {
         step("PythonRuntime.init") { PythonRuntime.init(this) }
         step("ChatStore.init") { ChatStore.init(this) }
         step("TempMedia.init") { TempMedia.init(this) }
+        // 无头文本浏览器（联网插件用）：延迟到首次使用时才创建 WebView
+        step("WebBrowser.init") { WebBrowser.init(this) }
         // 1.7.240 修复：旧版只有单一 qqAppId/qqSecret，必须迁移成第一条账号，
         // 否则升级后账号页 0 个账号、插件页显示“未配置账号”（迁移函数此前从未被调用）
         step("AccountManager.migrate") { com.astrbot.lite.core.AccountManager.migrateFromLegacy() }
+        // AI 已配置但没有任何账号时补一个载体账号（覆盖旧版只填 API、没建账号的情况）
+        step("AccountManager.ensureForAi") { com.astrbot.lite.core.AccountManager.ensureForAi() }
         step("QQPanelSync.runOnce") { com.astrbot.lite.core.QQPanelSync.runOnce(this) }
         // WebView 内核升级（1.7.145）：必须在任何 WebView 实例化前执行（下方 warmup 是首个实例化点）。
         // 用 assets 里的 webview-upgrade.apk 把老内核升到 Chromium 70+，根治机顶盒白屏。

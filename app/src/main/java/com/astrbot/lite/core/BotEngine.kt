@@ -33,6 +33,9 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
 
     private var client: QqBotClient? = null
 
+    /** 联网 Agent 的兜底内容（模型超时/空包时用）：由 WebAgent 内部处理，这里只保留思考过程 */
+    private var lastWebTrace: String = ""
+
     @Volatile private var running = false
 
     @Volatile private var lastStatus = "未启动"
@@ -186,6 +189,14 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
     @Volatile var testMode = false
 
     val isRunning: Boolean get() = running
+
+    /** 1.7.299：真正在线 = 引擎在跑 且 网关鉴权成功（READY）。
+     *  账号页不能再拿 isRunning 当在线——启动线程成功 ≠ 机器人连上 QQ。 */
+    val isOnline: Boolean get() = running && (client?.isOnline() == true)
+
+    /** 最近一次连接/鉴权错误；空串 = 尚未出错（正在连接中） */
+    val lastErrorDetail: String get() = client?.lastErrorText().orEmpty()
+
     fun lastStatusDetail(): String = lastStatus
 
     // ---------------- 启动 / 停止 ----------------
@@ -260,6 +271,120 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         // 1.7.237：gal/游戏等插件在后台线程查完后回调这里（可带封面图），不再阻塞消息线程
         PluginManager.asyncReply = { sessionKey, text, imageUrl ->
             asyncReplyWith(sessionKey, text, imageUrl)
+        }
+        // 1.7.322：Python 插件 context.send_message / event.send 的主动发送通道
+        PyBridge.chainSender = { sessionKey, partsJson -> sendPluginChain(sessionKey, partsJson) }
+    }
+
+    /** Python 插件主动发送：解析 parts 并逐项发送（支持文本/图片/语音/视频，文件降级为链接） */
+    private fun sendPluginChain(sessionKey: String, partsJson: String): Boolean {
+        val kind = sessionKey.substringBefore(':')
+        val openid = sessionKey.substringAfter(':')
+        if (kind.isBlank() || openid.isBlank() || (kind != "group" && kind != "c2c")) {
+            Logs.warn("[插件发送] 会话地址异常：$sessionKey")
+            return false
+        }
+        val parts = try {
+            PythonRuntime.parseParts(org.json.JSONArray(partsJson))
+        } catch (e: Exception) {
+            Logs.warn("[插件发送] parts 解析失败：${e.message}")
+            return false
+        }
+        if (parts.isEmpty()) return false
+        var sent = false
+        for (p in parts) {
+            try {
+                when (p.type) {
+                    "text" -> if (p.text.isNotBlank()) {
+                        emitChat(ChatEntry("bot", p.text, System.currentTimeMillis(), sessionKey))
+                        client?.sendText(kind, openid, p.text)
+                        sent = true
+                    }
+                    "image" -> {
+                        val bytes = partBytes(p)
+                        val ok = if (bytes != null) {
+                            client?.sendImage(kind, openid, bytes) == true
+                        } else if (p.url.isNotBlank()) {
+                            client?.sendImageFromUrl(kind, openid, p.url) == true
+                        } else {
+                            false
+                        }
+                        if (ok) {
+                            emitChat(ChatEntry("bot", "📷（图片）", System.currentTimeMillis(), sessionKey))
+                            sent = true
+                        } else {
+                            Logs.warn("[插件发送] 图片发送失败：${p.url.take(120)}${if (bytes != null) "（本地 ${bytes.size}B）" else ""}")
+                        }
+                    }
+                    "record" -> {
+                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            client?.sendVoice(kind, openid, bytes)
+                            emitChat(ChatEntry("bot", "🎤（语音）", System.currentTimeMillis(), sessionKey))
+                            sent = true
+                        }
+                    }
+                    "video" -> {
+                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            client?.sendVideo(kind, openid, bytes, "mp4")
+                            emitChat(ChatEntry("bot", "🎬（视频）", System.currentTimeMillis(), sessionKey))
+                            sent = true
+                        }
+                    }
+                    "file" -> {
+                        val name = p.name.ifBlank { "文件" }
+                        val link = p.url.ifBlank { p.path }
+                        if (link.isNotBlank()) {
+                            client?.sendText(kind, openid, "📎 $name\n$link")
+                            emitChat(ChatEntry("bot", "📎（文件）$name", System.currentTimeMillis(), sessionKey))
+                            sent = true
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Logs.warn("[插件发送] part 发送异常（${p.type}）：${t.javaClass.simpleName} ${t.message}")
+            }
+        }
+        if (sent) {
+            fireAfterMessageSent(sessionKey, parts.filter { it.type == "text" }.joinToString("\n") { it.text })
+        }
+        return sent
+    }
+
+    /** part 自带内容（base64/本地文件）→ 字节；URL 需走 downloadBytes。上限 24MB 防内存爆 */
+    private fun partBytes(p: PythonRuntime.PyPart): ByteArray? = try {
+        when {
+            p.b64.isNotBlank() -> {
+                val raw = if (p.b64.contains(",")) p.b64.substringAfter(",") else p.b64
+                android.util.Base64.decode(raw, android.util.Base64.DEFAULT)
+            }
+            p.path.isNotBlank() -> {
+                val f = java.io.File(p.path)
+                if (f.isFile && f.length() in 1..(24L * 1024 * 1024)) f.readBytes() else null
+            }
+            else -> null
+        }
+    } catch (e: Exception) {
+        Logs.warn("[插件发送] 读取媒体失败：${e.message}")
+        null
+    }
+
+    /** 下载插件给的媒体 URL（录音/视频），限制 24MB，避免把 32 位进程撑爆 */
+    private fun downloadBytes(url: String): ByteArray? {
+        if (url.isBlank() || !url.startsWith("http")) return null
+        return try {
+            val req = okhttp3.Request.Builder().url(url).build()
+            testImageHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val body = resp.body ?: return null
+                if (body.contentLength() > 24L * 1024 * 1024) return null
+                val bytes = body.bytes()
+                if (bytes.size > 24 * 1024 * 1024) null else bytes
+            }
+        } catch (e: Exception) {
+            Logs.warn("[插件发送] 下载媒体失败：${e.message}")
+            null
         }
     }
 
@@ -774,9 +899,21 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
             null
         }
 
+        // 1.7.322：插件命令也可能调用 get_using_provider/text_chat，AI 桥配置必须在分发前就绪
+        PythonRuntime.syncAiBridge()
+        // 1.7.323：AstrBot Agent 生命周期 hook（每条消息进入 Agent 时触发）
+        firePluginHook("on_agent_begin", convKey, userMsg)
         // 1. 被动触发插件（命令）
         val hit = PluginManager.handle(ev.content, convKey, ev)
         if (hit.handled) {
+            // 1.7.322：Python 插件消息链（文本+图片+语音+视频）按顺序真实发送
+            if (hit.parts.isNotEmpty()) {
+                deliverParts(ev, convKey, hit.parts)
+                if (hit.buttons != null) {
+                    client?.sendButtonsReply(ev, hit.reply ?: " ", hit.buttons)
+                }
+                return
+            }
             // 交互按钮（AstrBot 4.x ActionRow/Button）：走 markdown+keyboard，失败自动降级纯文本
             if (hit.buttons != null) {
                 val txt = hit.reply ?: ""
@@ -849,17 +986,17 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                     }
                 }
                 if (hit.reply != null) {
-                    deliver(ev, hit.reply)
+                    deliver(ev, hit.reply, skipHookRules = true)
                 }
                 return
             }
             if (hit.reply != null) {
-                deliver(ev, hit.reply)
+                deliver(ev, hit.reply, skipHookRules = true)
                 return
             }
             val msgs = buildMessages(persona, hist, ev.content, ev.sender, ev.kind, convKey, profile, hit.extraPrompt, null)
-            val ans = chatLoop(hist, ev.content, ev.sender, msgs)
-            deliver(ev, ans)
+            val ans = chatLoop(hist, ev.content, ev.sender, msgs, convKey)
+            deliverWithTrace(ev, ans)
             return
         }
 
@@ -878,14 +1015,21 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         val thought = ThoughtEngine.getThought(ev)
 
         val msgs = buildMessages(persona, hist, userMsg, ev.sender, ev.kind, convKey, profile, null, thought)
-        val ans = chatLoop(hist, userMsg, ev.sender, msgs)
-        deliver(ev, ans)
+        val ans = chatLoop(hist, userMsg, ev.sender, msgs, convKey)
+        deliverWithTrace(ev, ans)
     }
 
-    /** 统一发送回复：先记录文字（实时页/历史）→ TTS 插件开启则转语音发送，失败自动回退文字 */
-    private fun deliver(ev: QqMessageEvent, text: String) {
+    /** 统一发送回复：先记录文字（实时页/历史）→ TTS 插件开启则转语音发送，失败自动回退文字。
+     *  [tts] = false 时只发文字（联网思考过程这类过程消息不念出来）。
+     *  [skipHookRules] = true 时跳过 always(hook) 插件的文本清理，保留插件多步列表的换行/格式。 */
+    private fun deliver(
+        ev: QqMessageEvent,
+        text: String,
+        tts: Boolean = true,
+        skipHookRules: Boolean = false,
+    ) {
         var cleaned = text
-        val rules = PluginManager.cleanRules()
+        val rules = PluginManager.cleanRules(skipHook = skipHookRules)
         if (rules.isNotEmpty()) {
             for ((regex, replacement) in rules) {
                 cleaned = regex.replace(cleaned, replacement)
@@ -908,12 +1052,13 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         if (personalityOn() && talkedAboutDream(cleaned) && !BotState.dreamMentionedToday()) {
             BotState.markDreamMentionedToday()
         }
-        if (ttsOn()) {
+        if (tts && ttsOn()) {
             try {
                 val audio = TTSEngine.synth(cleaned)
                 if (audio != null) {
                     sendVoiceOrTest(ev, audio)
                     Logs.info("[TTS] 已转语音发送（${ev.kind}${if (testMode) "·测试台" else ""}）")
+                    fireAfterMessageSent("${ev.kind}:${ev.openid}", cleaned)
                     return
                 }
                 Logs.warn("[TTS] 合成失败，回退文字发送")
@@ -928,6 +1073,92 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         }
         Logs.info("[发送] 提交回复 ${cleaned.length} 字：${cleaned.take(30)}…")
         c.sendReply(ev, cleaned)
+        fireAfterMessageSent("${ev.kind}:${ev.openid}", cleaned)
+    }
+
+    /** 联网思考过程：开启时先发过程消息（只发文字、不转语音），再发最终回复，共两条消息 */
+    private fun deliverWithTrace(ev: QqMessageEvent, text: String) {
+        val trace = lastWebTrace
+        lastWebTrace = ""
+        if (trace.isNotBlank()) deliver(ev, trace, tts = false)
+        deliver(ev, text)
+    }
+
+    /**
+     * 1.7.322：按顺序投递 Python 插件的富媒体 parts。
+     * 文本走 deliver（保留清洗规则/TTS），图片/语音/视频走对应 QQ 富媒体接口。
+     * 旧版把图片统一拼成「🔗 url」文本，用户能看到链接但收不到图片。
+     */
+    private fun deliverParts(ev: QqMessageEvent, convKey: String, parts: List<PythonRuntime.PyPart>) {
+        for (p in parts) {
+            try {
+                when (p.type) {
+                    "text" -> if (p.text.isNotBlank()) deliver(ev, p.text, tts = false, skipHookRules = true)
+                    "image" -> {
+                        val bytes = partBytes(p)
+                        if (testMode) {
+                            if (bytes != null) {
+                                emitTestImageBytes(ev, bytes, "png")
+                            } else if (p.url.isNotBlank()) {
+                                emitTestImageFromUrl(ev, p.url)
+                            }
+                            emitTestReply(ev, "📷（图片）")
+                        } else {
+                            val ok = if (bytes != null) {
+                                client?.sendImage(ev.kind, ev.openid, bytes) == true
+                            } else if (p.url.isNotBlank()) {
+                                client?.sendImageFromUrl(ev.kind, ev.openid, p.url) == true
+                            } else {
+                                false
+                            }
+                            if (ok) {
+                                emitChat(ChatEntry("bot", "📷（图片）", System.currentTimeMillis(), convKey))
+                            } else {
+                                Logs.warn("[插件发送] 图片发送失败：${p.url.take(120)}")
+                            }
+                        }
+                    }
+                    "record" -> {
+                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            if (testMode) {
+                                sendVoiceOrTest(ev, bytes)
+                            } else {
+                                client?.sendVoice(ev.kind, ev.openid, bytes)
+                                emitChat(ChatEntry("bot", "🎤（语音）", System.currentTimeMillis(), convKey))
+                            }
+                        } else {
+                            Logs.warn("[插件发送] 语音内容为空/下载失败：${p.url.take(120)}")
+                        }
+                    }
+                    "video" -> {
+                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            if (testMode) {
+                                emitTestReply(ev, "🎬（视频 ${bytes.size / 1024}KB）")
+                            } else {
+                                client?.sendVideo(ev.kind, ev.openid, bytes, "mp4")
+                                emitChat(ChatEntry("bot", "🎬（视频）", System.currentTimeMillis(), convKey))
+                            }
+                        } else {
+                            Logs.warn("[插件发送] 视频内容为空/下载失败：${p.url.take(120)}")
+                        }
+                    }
+                    "file" -> {
+                        val name = p.name.ifBlank { "文件" }
+                        val link = p.url.ifBlank { p.path }
+                        if (link.isNotBlank()) {
+                            deliver(ev, "📎 $name\n$link", tts = false)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Logs.warn("[插件发送] part 投递异常（${p.type}）：${t.javaClass.simpleName} ${t.message}")
+            }
+        }
+        if (parts.any { it.type != "text" }) {
+            fireAfterMessageSent("${ev.kind}:${ev.openid}", parts.filter { it.type == "text" }.joinToString("\n") { it.text })
+        }
     }
 
     /** 发 TTS 语音：真实 QQ 直发；测试台存临时文件、以 🔊 voice:// 标记回传（控制台渲染为可播放气泡） */
@@ -1053,6 +1284,121 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         else -> ev.openid
     }
 
+    /** 已启用的 AstrBot 插件 id（hook / 工具桥共用） */
+    private fun pythonPluginIds(): JSONArray {
+        val ids = JSONArray()
+        PluginManager.installed()
+            .filter { it.enabled && (it.type == "python" || PythonRuntime.hasPlugin(it.id)) }
+            .forEach { ids.put(it.id) }
+        return ids
+    }
+
+    /** 纯观察型 hook（on_agent_begin / on_waiting_llm_request / after_message_sent）：失败静默 */
+    private fun firePluginHook(kind: String, session: String, text: String) {
+        try {
+            if (!PythonRuntime.isReady()) return
+            val ids = pythonPluginIds()
+            if (ids.length() == 0) return
+            val payload = JSONObject().put("ids", ids).put("text", text).put("session", session)
+            PythonRuntime.runLlmHooks(kind, payload.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 工具 hook：on_using_llm_tool / on_llm_tool_respond */
+    private fun fireToolHook(
+        phase: String,
+        session: String,
+        tool: String,
+        args: Map<String, String>,
+        result: String?,
+    ) {
+        try {
+            if (!PythonRuntime.isReady()) return
+            val ids = pythonPluginIds()
+            if (ids.length() == 0) return
+            val payload = JSONObject()
+                .put("ids", ids)
+                .put("session", session)
+                .put("tool", tool)
+                .put("tool_args", JSONObject(args))
+            if (result != null) payload.put("tool_result", result.take(8000))
+            val kind = if (phase == "using") "on_using_llm_tool" else "on_llm_tool_respond"
+            PythonRuntime.runLlmHooks(kind, payload.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    /** after_message_sent 递归保护：hook 里再发消息不重复触发 */
+    private val inAfterMessageSent = ThreadLocal<Boolean>()
+
+    private fun fireAfterMessageSent(session: String, text: String) {
+        if (inAfterMessageSent.get() == true) return
+        inAfterMessageSent.set(true)
+        try {
+            firePluginHook("after_message_sent", session, text)
+        } finally {
+            inAfterMessageSent.set(false)
+        }
+    }
+
+    /** 插件 @filter.llm_tool 注册的工具（排除与内置联网工具重名的） */
+    private fun pluginTools(): List<PythonRuntime.PyTool> {
+        val ids = pythonPluginIds()
+        if (ids.length() == 0) return emptyList()
+        val idList = mutableListOf<String>()
+        for (i in 0 until ids.length()) idList.add(ids.optString(i))
+        val builtin = setOf("web_search", "web_fetch", "web_open", "web_click", "web_type", "web_back")
+        return PythonRuntime.listPluginTools(idList).filter { it.name !in builtin }
+    }
+
+    private fun pluginToolsJson(tools: List<PythonRuntime.PyTool>): String? {
+        if (tools.isEmpty()) return null
+        val arr = JSONArray()
+        tools.forEach { t ->
+            val params = try {
+                JSONObject(t.parametersJson)
+            } catch (_: Exception) {
+                JSONObject().put("type", "object").put("properties", JSONObject())
+            }
+            arr.put(
+                JSONObject().put("type", "function").put(
+                    "function",
+                    JSONObject()
+                        .put("name", t.name)
+                        .put("description", t.description.ifBlank { "由已安装插件提供的工具" })
+                        .put("parameters", params),
+                ),
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun pluginToolHint(tools: List<PythonRuntime.PyTool>): String? {
+        if (tools.isEmpty()) return null
+        val sb = StringBuilder()
+        sb.append("【插件工具】以下工具由已安装插件提供，需要时优先用原生工具调用；")
+        sb.append("若接口不支持原生工具，则在回复末尾单独一行输出 JSON（不要代码块）：")
+        sb.append("{\"tool\":\"工具名\",\"参数\":\"值\"}。\n")
+        tools.forEach { t ->
+            sb.append("- ").append(t.name).append("：").append(t.description.ifBlank { "插件工具" }.take(300))
+            val props = try {
+                JSONObject(t.parametersJson).optJSONObject("properties")
+            } catch (_: Exception) {
+                null
+            }
+            if (props != null && props.length() > 0) {
+                val names = props.keys()
+                val list = mutableListOf<String>()
+                while (names.hasNext()) list.add(names.next())
+                sb.append("（参数：").append(list.joinToString("、")).append("）")
+            }
+            sb.append("\n")
+        }
+        sb.append("工具结果会由系统回传；不需要时正常回答。")
+        return sb.toString()
+    }
+
     /**
      * on_llm_request 钩子（1.7.88）：已装 Python 插件可改写要发给模型的消息。
      * 返回改写后的列表；无 Python 插件/失败/超时返回 null（调用方保持原消息）。
@@ -1123,12 +1469,26 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
      * 1.7.88：调用前同步 LLM 桥配置（插件 context.llm_generate 用）+ on_llm_request 改写消息；
      * 得到回复后经 on_llm_response 改写。
      */
-    private fun chatLoop(hist: ArrayDeque<ChatMsg>, userMsg: String, sender: String?, msgs: List<ChatMsg>): String {
+    private fun chatLoop(
+        hist: ArrayDeque<ChatMsg>,
+        userMsg: String,
+        sender: String?,
+        msgs: List<ChatMsg>,
+        sessionKey: String,
+    ): String {
+        lastWebTrace = ""
         PythonRuntime.syncAiBridge()
         val llmReq = hookLlmRequest(msgs)
         val effMsgs = llmReq ?: msgs
+        // 1.7.323：等待 LLM 前触发（插件可用来发“正在思考”提示/准备上下文）
+        firePluginHook("on_waiting_llm_request", sessionKey, userMsg)
+        // 联网插件启用时：从一开始就交给 Agent（带 tools 的模型循环），
+        // 模型自己决定搜不搜、搜几个领域、什么时候结束，不再靠关键词强迫触发；
+        // 插件注册了 @filter.llm_tool 时也需要工具循环（即使没开联网）
+        val webOn = PluginManager.webSearchEnabled()
+        val pyTools = pluginTools()
         var reply = try {
-            AiPool.chatFor("chat", effMsgs)
+            if (webOn || pyTools.isNotEmpty()) runWebAgent(effMsgs, sessionKey, webOn, pyTools) else AiPool.chatForAccount(accountId, effMsgs)
         } catch (e: Exception) {
             Logs.warn("AI 调用失败 -> ${e.message}")
             val msg = e.message.orEmpty()
@@ -1146,13 +1506,13 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
             if (skill != null) {
                 Logs.info("LLM 调用技能 ${skill.name}（参数：${arg.take(60)}）")
                 Logs.debug("[技能] 改写前(原始回复): ${reply.take(300)}")
-                val skillInstr = "【使用技能 ${skill.name}】\n请求内容：${arg.ifBlank { "（无参数，按技能说明执行）" }}\n技能执行说明：\n${skill.prompt}\n请按技能说明完成该技能，并直接输出最终回答。"
+                val skillInstr = "【使用技能 ${skill.name}】\n请求内容：${arg.ifBlank { "（无参数，按技能说明执行）" }}\n技能执行说明：\n${skill.prompt}\n请按技能说明完成该技能，并直接输出最终回答。无论技能说明是什么风格，最终回答都必须保持人设卡（第一条 system）的语气、口吻和称呼，不要变成播报腔。"
                 Logs.debug("[技能] 注入指令: ${skillInstr.take(500)}")
                 val msgs2 = effMsgs.toMutableList()
                 msgs2.add(ChatMsg("assistant", reply))
                 msgs2.add(ChatMsg("user", skillInstr))
                 val rewritten = try {
-                    AiPool.submit("chat", msgs2, 30_000) ?: run {
+                    AiPool.submitForAccount(accountId, msgs2, 30_000) ?: run {
                         Logs.warn("[技能] ${skill.name} 调用超时（30s），回复保持原文")
                         reply
                     }
@@ -1170,6 +1530,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                 Logs.debug("[技能] 未命中技能，原始回复保留: ${reply.take(200)}")
             }
         }
+        // 联网已在 chatLoop 开头由 WebAgent 完成（工具循环内自行决定搜索与结束）
         // 对外输出时应用总是触发(hook)插件的正则清理（如 clean_response 删除括号内容）。
         // 注意：历史记录保存“原始”回复，避免 AI 上下文里全是清理后的干净文本，
         // 导致关闭过滤插件后依然不输出之前被过滤的内容（如括号、表情）。
@@ -1202,6 +1563,53 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         val re = Regex("""调用技能\s*[:：]\s*(/\S+)(?:\s+(.*))?""")
         val m = re.findAll(reply).lastOrNull() ?: return null
         return m.groupValues[1] to m.groupValues.getOrElse(2) { "" }.trim()
+    }
+
+    /**
+     * 联网 Agent：从第一条消息起就带工具，由模型按规则自主调用（多领域可并行、多轮嵌套）。
+     * 这里只负责读配置、把思考过程交给上层发送。
+     */
+    private fun runWebAgent(
+        msgs: List<ChatMsg>,
+        sessionKey: String,
+        webOn: Boolean,
+        tools: List<PythonRuntime.PyTool>,
+    ): String {
+        val cfg = PluginManager.webSearchConfig()
+        // 搜索深度/轮数不再让用户配置：由模型按需规划，系统只保留安全上限防死循环
+        val opt = WebAgent.Options(
+            maxChars = cfg.firstOrNull { it.key == "maxChars" }?.value?.trim()?.toIntOrNull()
+                ?.coerceIn(500, 12000) ?: 2000,
+            pages = 2,
+            maxSteps = WebAgent.DEFAULT_MAX_STEPS,
+            showTrace = cfg.firstOrNull { it.key == "showTrace" }?.value?.trim()?.lowercase()
+                .let { it == "1" || it == "true" || it == "on" || it == "yes" },
+            accountId = accountId,
+        )
+        val convo = msgs.toMutableList()
+        // 插件工具说明放在 system 段落末尾，模型-native tools 之外还有文本协议兜底
+        pluginToolHint(tools)?.let { hint ->
+            val at = convo.indexOfLast { it.role == "system" } + 1
+            convo.add(at.coerceIn(0, convo.size), ChatMsg("system", hint))
+        }
+        val out = WebAgent.run(
+            convo,
+            opt,
+            includeWeb = webOn,
+            extraToolsJson = pluginToolsJson(tools),
+            extraToolNames = tools.map { it.name }.toSet(),
+            extraToolCaller = { name, args ->
+                val json = try {
+                    JSONObject(args).toString()
+                } catch (_: Exception) {
+                    "{}"
+                }
+                PythonRuntime.callPluginTool(name, json) ?: "❌ 插件工具执行失败（Python 环境未就绪或工具异常）"
+            },
+            onTool = { phase, name, args, result -> fireToolHook(phase, sessionKey, name, args, result) },
+        )
+        if (out.trace.isNotBlank()) lastWebTrace = out.trace
+        return out.answer
     }
 
     /** 人格化 system 指令：核心是"像真人发微信"——短、口语、带当下状态。
@@ -1273,7 +1681,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
             // 群聊背景：把对话场景从“现实世界”改成“群聊”，让 AI 知道自己在群里、按昵称区分每个人。
             // 群聊背景子开关关闭时跳过（用 realityOn 的现实世界身份段替代）。
             if (kind == "group" && groupCtxOn()) {
-                msgs.add(ChatMsg("system", "你正在一个QQ群里聊天。你看到的每条发言都是「昵称 说：消息内容」的格式：冒号前（“说”字前）的是发言者的名字/昵称，用来区分是谁说的、以及你称呼他时用；它可能是不像人名的任意短语（例如“我喜欢猫”“开心就好”），那也是他的名字，一律只当名字、绝不把它当成发言内容或据此推断含义、也不要复述它。冒号之后才是这个人真正说的话。回应别人时直接用对方昵称称呼，但你的回复正文不要带“昵称 说：”前缀。"))
+                msgs.add(ChatMsg("system", "你正在一个QQ群里聊天。你看到的每条发言都是「{昵称} 说：消息内容」的格式：花括号 {} 里包着的永远是发言者的名字/昵称，只是名字、不是发言内容；花括号内可能是任何短语（例如“我喜欢猫”“开心就好”），一律只当名字，绝不把它当成内容、不要据此推断含义、也不要复述花括号本身。「说：」之后才是这个人真正说的话。回应别人时直接用对方昵称称呼，但你的回复正文不要带“{昵称} 说：”前缀。"))
             }
             // 人格化：有生活、会思考、心情影响回复（去AI化/语言多样/做梦/脑补）
             msgs.add(ChatMsg("system", personaSystem()))
@@ -1282,7 +1690,12 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         ContextManager.summaryOf(convKey)?.let { msgs.add(ChatMsg("system", "【对话摘要】\n$it")) }
         ContextManager.renderProfileSystem(profile)?.let { msgs.add(ChatMsg("system", it)) }
         // 总是触发（hook）插件：指令注入每条消息
-        PluginManager.alwaysInstructions().forEach { msgs.add(ChatMsg("system", it)) }
+        val always = PluginManager.alwaysInstructions()
+        always.forEach { msgs.add(ChatMsg("system", it)) }
+        // 时间日期感知插件启用时会多一条【当前真实时间】，打一行日志便于核对是否真的发给了模型
+        always.firstOrNull { it.startsWith("【当前真实时间】") }?.let {
+            Logs.info("[时钟] 已注入当前时间：${it.take(64)}")
+        }
         // LLM 触发（技能）：把技能列表和调用语法告诉模型
         val skills = PluginManager.llmSkills()
         if (skills.isNotEmpty()) {

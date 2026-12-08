@@ -249,10 +249,16 @@ object LocalWebServer {
                 return
             }
             var contentLength = 0
+            var hostHeader = ""
+            var originHeader = ""
             for (i in 1 until lines.size) {
                 val line = lines[i]
                 if (line.startsWith("Content-Length:", true)) {
                     contentLength = line.substringAfter(":").trim().toIntOrNull() ?: 0
+                } else if (line.startsWith("Host:", true)) {
+                    hostHeader = line.substringAfter(":").trim()
+                } else if (line.startsWith("Origin:", true)) {
+                    originHeader = line.substringAfter(":").trim()
                 }
             }
             val parts = requestLine.split(" ")
@@ -279,9 +285,37 @@ object LocalWebServer {
             val path = rawPath.substringBefore("?")
             val query = rawPath.substringAfter("?", "")
             val out = sock.getOutputStream()
+            val isApi = path.startsWith("/__api/")
+
+            // 1.7.319 安全加固：本地服务只允许本机同源访问。
+            // - Host 校验挡 DNS rebinding（evil.com 解析到 127.0.0.1 后同源读全部接口）
+            // - Origin 校验挡跨站 CSRF（任意网页向 127.0.0.1:1024 发起读写请求）
+            val listenPort = port
+            val allowedHosts = setOf(
+                "127.0.0.1:$listenPort",
+                "localhost:$listenPort",
+                "[::1]:$listenPort",
+                "127.0.0.1",
+                "localhost",
+                "[::1]",
+            )
+            if (hostHeader.isNotEmpty() && hostHeader !in allowedHosts) {
+                Logs.warn("[本地服务] 拒绝异常 Host（疑似 DNS rebinding）：$hostHeader")
+                writeForbidden(out, "bad host")
+                return
+            }
+            val allowedOrigins = setOf(
+                "http://127.0.0.1:$listenPort",
+                "http://localhost:$listenPort",
+                "http://[::1]:$listenPort",
+            )
+            if (isApi && originHeader.isNotEmpty() && originHeader !in allowedOrigins) {
+                Logs.warn("[本地服务] 拒绝跨站 API 调用：Origin=$originHeader")
+                writeForbidden(out, "cross-origin")
+                return
+            }
 
             // 请求级日志（1.7.95）：页面开没开/请求到没到/哪层失败，日志一眼可见
-            val isApi = path.startsWith("/__api/")
             if (isApi) Logs.info("[本地服务] $method $path${if (query.isNotBlank()) "?$query" else ""}")
 
             when {
@@ -299,6 +333,12 @@ object LocalWebServer {
                     }
                 }
                 isApi -> serveApi(method, path, query, bodyBytes, out)
+                // 1.7.315：插件页面兼容——官方 dashboard 的页面桥 SDK 路径。
+                // 记忆面板等页面会静态引用 <script src="/api/plugin/page/bridge-sdk.js">，
+                // 旧版返回 "Not Found" 文本被当 JS 执行（SyntaxError）。这里返回宿主同一份桥：
+                // 已注入时它自己直接 return，未注入时提供同源 fetch 桥。
+                path == "/api/plugin/page/bridge-sdk.js" ->
+                    writeText(out, "application/javascript; charset=utf-8", PluginWebUiBridge.JS)
                 else -> serveStatic(path, out)
             }
             out.flush()
@@ -341,8 +381,113 @@ object LocalWebServer {
             queryJson = queryToJson(query),
             bodyJson = bodyStr,
         )
+        // 1.7.322：插件返回 stream_response/file_response 时不再回 JSON 错误，
+        // 由本地服务直接流式写出 SSE / 文件（bridge.subscribeSSE / bridge.download）。
+        val o = try {
+            org.json.JSONObject(raw)
+        } catch (_: Exception) {
+            null
+        }
+        val streamId = o?.optString("stream").orEmpty()
+        if (o != null && streamId.isNotBlank()) {
+            serveSse(out, streamId)
+            return
+        }
+        val filePath = o?.optString("file_path").orEmpty()
+        if (o != null && filePath.isNotBlank()) {
+            serveFileDownload(out, o, filePath)
+            return
+        }
         // 垫片响应里可能带 config 写回字段——callWebApi 内部已剥离并持久化，这里原样透传
         writeJson(out, raw)
+    }
+
+    /** SSE：逐块从 Python 拉取并 flush；客户端断开时通知垫片取消生成器 */
+    private fun serveSse(out: OutputStream, streamId: String) {
+        val headers = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/event-stream; charset=utf-8\r\n" +
+            "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+            "Connection: close\r\n" +
+            "X-Accel-Buffering: no\r\n\r\n"
+        try {
+            out.write(headers.toByteArray(Charsets.UTF_8))
+            out.flush()
+            var idle = 0
+            while (true) {
+                val chunk = PythonRuntime.pullWebStream(streamId, 8.0) ?: break
+                val c = try {
+                    org.json.JSONObject(chunk)
+                } catch (_: Exception) {
+                    continue
+                }
+                when (c.optString("kind")) {
+                    "chunk" -> {
+                        idle = 0
+                        val text = c.optString("text")
+                        if (text.isNotEmpty()) {
+                            out.write(text.toByteArray(Charsets.UTF_8))
+                        } else {
+                            val b64 = c.optString("b64")
+                            if (b64.isNotEmpty()) {
+                                try {
+                                    out.write(android.util.Base64.decode(b64, android.util.Base64.DEFAULT))
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                        out.flush()
+                    }
+                    "keepalive" -> {
+                        idle++
+                        // 8 秒没数据发一次 SSE 注释，防中间层/浏览器判定空闲断开；约 16 分钟无事件则收尾
+                        out.write(": ping\n\n".toByteArray(Charsets.UTF_8))
+                        out.flush()
+                        if (idle > 120) break
+                    }
+                    "error" -> {
+                        val msg = c.optString("error")
+                        Logs.warn("[SSE] 插件流异常: ${msg.take(200)}")
+                        out.write(("event: error\ndata: " + org.json.JSONObject.quote(msg) + "\n\n").toByteArray(Charsets.UTF_8))
+                        out.flush()
+                        break
+                    }
+                    "end" -> break
+                }
+            }
+        } catch (e: Exception) {
+            // 页面关闭/取消订阅会走到这里（写入已关闭的 socket），属正常路径
+            Logs.info("[SSE] 连接结束: ${e.message}")
+        } finally {
+            PythonRuntime.closeWebStream(streamId)
+        }
+    }
+
+    /** 文件下载：Content-Disposition + 分块写出（不整文件读内存） */
+    private fun serveFileDownload(out: OutputStream, o: org.json.JSONObject, path: String) {
+        val f = File(path)
+        if (!f.isFile) {
+            writeJson(out, """{"ok":"false","error":"文件不存在"}""")
+            return
+        }
+        val mime = o.optString("content_type", "application/octet-stream")
+        val name = o.optString("filename", f.name)
+        val enc = java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+        val header = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: $mime\r\n" +
+            "Content-Length: ${f.length()}\r\n" +
+            "Content-Disposition: attachment; filename*=UTF-8''$enc\r\n" +
+            "Connection: close\r\n\r\n"
+        out.write(header.toByteArray(Charsets.UTF_8))
+        f.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            }
+        }
+        out.flush()
+        Logs.info("[本地服务] 文件下载：$name（${f.length()} 字节）")
     }
 
     /** `a=1&b=x` → JSON 字符串 {"a":"1","b":"x"}（多值取并逗号连接，够页面用） */
@@ -358,6 +503,81 @@ object LocalWebServer {
             }
         } catch (_: Exception) {
         }
+        return o.toString()
+    }
+
+    /**
+     * 1.7.322：插件页面初始上下文（官方 BridgeContext 最小集）。
+     * 旧版 ctx 恒为空默认值，页面拿不到插件名/版本/i18n/深色模式；
+     * 现在从 plugin.json、metadata.yaml、.astrbot-plugin/i18n 读取后随 HTML 注入。
+     */
+    private fun buildInitialContext(root: File, pid: String, viewRel: String): String {
+        val o = org.json.JSONObject()
+        val info = try {
+            PluginManager.installed(pid)
+        } catch (_: Exception) {
+            null
+        }
+        var name = info?.name?.takeIf { it.isNotBlank() } ?: pid
+        var version = info?.version.orEmpty()
+        var display = name
+        try {
+            val metaFile = File(root, "metadata.yaml")
+            if (metaFile.isFile) {
+                val txt = metaFile.readText(Charsets.UTF_8)
+                fun yamlVal(key: String): String = try {
+                    Regex("(?m)^\\s*" + key + "\\s*:\\s*['\"]?([^'\"\\n]+)")
+                        .find(txt)?.groupValues?.get(1)?.trim().orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                yamlVal("name").takeIf { it.isNotBlank() }?.let { name = it }
+                yamlVal("version").takeIf { it.isNotBlank() }?.let { version = it }
+                yamlVal("display_name").takeIf { it.isNotBlank() }?.let { display = it }
+                if (display == name) {
+                    yamlVal("displayName").takeIf { it.isNotBlank() }?.let { display = it }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        val page = viewRel.trim('/').split('/').lastOrNull { it.isNotBlank() } ?: root.name
+        val i18n = org.json.JSONObject()
+        for (loc in listOf("zh-CN", "en-US")) {
+            val f = File(root, ".astrbot-plugin/i18n/$loc.json")
+            if (f.isFile) {
+                try {
+                    i18n.put(loc, org.json.JSONObject(f.readText(Charsets.UTF_8)))
+                } catch (_: Exception) {
+                }
+            }
+        }
+        var title = page
+        try {
+            val locObj = i18n.optJSONObject("zh-CN") ?: i18n.optJSONObject("en-US")
+            val views = locObj?.optJSONObject("views") ?: locObj?.optJSONObject("pages")
+            val pv = views?.optJSONObject(page)
+            pv?.optString("title")?.takeIf { it.isNotBlank() }?.let { title = it }
+        } catch (_: Exception) {
+        }
+        val dark = try {
+            val cfg = Storage.appContext?.resources?.configuration
+            val nightMask = android.content.res.Configuration.UI_MODE_NIGHT_MASK
+            val nightYes = android.content.res.Configuration.UI_MODE_NIGHT_YES
+            cfg != null && (cfg.uiMode and nightMask) == nightYes
+        } catch (_: Exception) {
+            false
+        }
+        o.put("pluginName", name)
+            .put("displayName", display)
+            .put("pageName", page)
+            .put("pageTitle", title)
+            .put("version", version)
+            .put("locale", "zh-CN")
+            .put("i18n", i18n)
+            .put("isDark", dark)
+            .put("target", "plugin_page")
+            .put("themeColors", org.json.JSONObject())
+            .put("health", org.json.JSONObject().put("status", "ok"))
         return o.toString()
     }
 
@@ -412,7 +632,14 @@ object LocalWebServer {
             ext == "html" || ext == "htm" -> {
                 var html = f.readText(Charsets.UTF_8)
                 html = WebConverter.rewrite(html, loadManifest(root))
-                writeText(out, "text/html; charset=utf-8", PluginWebUiBridge.inject(html))
+                val viewRel = relFinal.substringBeforeLast('/', "")
+                val ctxJson = try {
+                    buildInitialContext(root, pid, viewRel)
+                } catch (e: Exception) {
+                    Logs.warn("[本地服务] 页面上下文生成失败: ${e.message}")
+                    null
+                }
+                writeText(out, "text/html; charset=utf-8", PluginWebUiBridge.inject(html, ctxJson))
             }
             ext == "css" -> {
                 val css = WebConverter.rewrite(f.readText(Charsets.UTF_8), loadManifest(root))
@@ -421,7 +648,12 @@ object LocalWebServer {
             else -> {
                 val mime = mimeFor(ext)
                 val bytes = f.readBytes()
-                out.write("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                out.write(
+                    (
+                        "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\n" +
+                            "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+                        ).toByteArray(),
+                )
                 out.write(bytes)
             }
         }
@@ -532,11 +764,26 @@ document.getElementById('env').textContent=JSON.stringify({
 
     private fun writeText(out: OutputStream, mime: String, body: String) {
         val bytes = body.toByteArray(Charsets.UTF_8)
-        out.write("HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+        // 1.7.322：插件页/JS 更新后 WebView 不应拿磁盘缓存跑旧代码
+        out.write(
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: $mime\r\nContent-Length: ${bytes.size}\r\n" +
+                    "Cache-Control: no-store, no-cache, must-revalidate\r\nConnection: close\r\n\r\n"
+                ).toByteArray(),
+        )
         out.write(bytes)
     }
 
     private fun writeJson(out: OutputStream, json: String) {
         writeText(out, "application/json; charset=utf-8", json)
+    }
+
+    /** 1.7.319：403（Host 非本机 / 跨站 Origin 调用 API），防止 DNS rebinding 与 CSRF */
+    private fun writeForbidden(out: OutputStream, reason: String) {
+        val bytes = """{"ok":"false","error":"forbidden: $reason"}""".toByteArray(Charsets.UTF_8)
+        val head = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+        out.write(head.toByteArray())
+        out.write(bytes)
     }
 }

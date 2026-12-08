@@ -6,10 +6,18 @@
         <item name="android:colorAccent">@color/colorAccent</item>
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:statusBarColor">@color/colorPrimaryDark</item>
+        <!-- 1.7.400：全局弹窗大圆角，替换系统方角白底 -->
+        <item name="android:alertDialogTheme">@style/AppDialogTheme</item>
         <!-- 全局按钮统一样式：不用逐处改调用点，所有 Button(context) 自动套用 -->
         <item name="android:buttonStyle">@style/AppButton</item>
         <!-- 全局输入框统一样式：与按钮同一套圆角语言 -->
         <item name="android:editTextStyle">@style/AppEditText</item>
+    </style>
+
+    <!-- 弹窗主题：圆角背景 + 主色强调；文字沿用系统亮色排版 -->
+    <style name="AppDialogTheme" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg</item>
+        <item name="android:colorAccent">@color/colorPrimary</item>
     </style>
 
     <!-- 现代简约输入框：圆角浅底 + 细描边，内容留白更舒展 -->

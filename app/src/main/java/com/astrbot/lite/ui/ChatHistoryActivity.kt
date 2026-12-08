@@ -251,7 +251,7 @@ class ChatHistoryActivity : Activity() {
             .setTitle(sessionLabel(key) + "（" + items.size + " 条）")
             .setView(scroll)
             .setNegativeButton("关闭", null)
-            .show()
+            .showFitted(this, fitHeight = true)
     }
 
     private fun editEntry(index: Int, snapshot: ChatEntry, onSaved: (String) -> Unit) {
@@ -292,7 +292,7 @@ class ChatHistoryActivity : Activity() {
                 Toast.makeText(this, "已保存到聊天记录文件", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showFitted(this, fitHeight = true)
     }
 
     private fun toggleSelectAll() {

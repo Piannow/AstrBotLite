@@ -44,7 +44,7 @@ object InstallPanel {
         }
         val pctText = TextView(act).apply {
             textSize = 13f
-            setTextColor(Color.parseColor("#4FC3F7"))
+            setTextColor(Color.parseColor("#6D8DFF")) // 1.7.402：浅主色蓝，配深色底
             text = "0%"
         }
         val bar = ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -54,7 +54,7 @@ object InstallPanel {
         val closeBtn = TextView(act).apply {
             text = "✕"
             textSize = 16f
-            setTextColor(Color.parseColor("#90A4AE"))
+            setTextColor(Color.parseColor("#8A94A6"))
             setPadding(dp(act, 12), 0, dp(act, 8), 0)
             setOnClickListener { detach() }
         }
@@ -64,7 +64,7 @@ object InstallPanel {
             addView(
                 TextView(act).apply {
                     textSize = 13f
-                    setTextColor(Color.parseColor("#4FC3F7"))
+                    setTextColor(Color.parseColor("#6D8DFF"))
                     text = title
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
@@ -75,7 +75,7 @@ object InstallPanel {
         val root = LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(act, 14), dp(act, 10), dp(act, 14), dp(act, 10))
-            setBackgroundColor(Color.parseColor("#263238"))
+            setBackgroundColor(Color.parseColor("#10141A"))
             elevation = dp(act, 8).toFloat()
             addView(headRow)
             addView(
@@ -112,7 +112,7 @@ object InstallPanel {
             if (!InstallProgress.active) {
                 // 完成：终态短暂展示后**自动消失**（成功 2.5s / 失败 5s）
                 val ok = !s.contains("失败") && !s.contains("！")
-                stageText.setTextColor(if (ok) Color.parseColor("#66BB6A") else Color.parseColor("#EF5350"))
+                stageText.setTextColor(if (ok) Color.parseColor("#34D399") else Color.parseColor("#FF7A7A"))
                 handler.postDelayed({ detach() }, if (ok) 2500L else 5000L)
             }
         }

@@ -12,8 +12,8 @@ android {
         applicationId "com.astrbot.lite"
         minSdk 24
         targetSdk 34
-        versionCode 439
-        versionName "1.2"
+        versionCode 578
+        versionName "1.7.404"
         ndk {
             // arm64-v8a（现代手机/盒子）；armeabi-v7a（32 位机顶盒，IP502H 类）；x86_64（模拟器）
             abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
@@ -54,6 +54,65 @@ android {
                 // import 失败 → Web API 注册表 0 条 → 页面按钮全 404。两个纯 py 包（无 ABI 膨胀）
                 install('lunar-python')
                 install('pixivpy-async')
+                // 1.7.297：画境拾珍新版在 pixiv/network.py 顶层 import aiohttp_socks 的
+                // ProxyError/ProxyConnector，缺它 → 插件 import 失败 → Web API 全 404。
+                // 0.8.4 是最后一个只要求 aiohttp>=2.3.2 的版本（0.9+ 虽声明 >=3.10 但代码
+                // 用 AddrInfoType 顶层导出，与本工程锁定的 aiohttp 3.9.1 不兼容）。
+                // python-socks 2.7.2 满足其 <3.0.0 约束；两者均 py3-none-any 纯 Python wheel，
+                // 已放入 wheelhouse（--only-binary=:all: 下可离线安装）。
+                install('aiohttp-socks==0.8.4')
+                install('python-socks==2.7.2')
+                // 1.7.320：插件出站 HTTP 需要真实 httpx。陪伴插件的提供商适配器/视频生成、
+                // 记忆面板等都会 import httpx 发外部请求；旧版只有占位桩（能 import 但发不出请求）。
+                // httpx 及依赖（httpcore/h11/anyio/certifi/idna/sniffio）均为纯 Python wheel。
+                install('httpx==0.27.2')
+                // httpx 走 SOCKS 代理时必需（与本工程已装的 aiohttp-socks 对应）
+                install('socksio==1.0.0')
+                // 1.7.321：bili 播放器登录二维码需要 qrcode（纯 Python，出图走已装的 Pillow）
+                install('qrcode==7.4.2')
+                // ===== 1.7.322 P2：市场 Top1000 高频依赖 =====
+                // 纯 Python（wheel 已放 wheelhouse；版本与 Python 3.11/Chaquopy 兼容）
+                install('aiofiles==23.2.1')
+                install('beautifulsoup4==4.12.3')
+                install('soupsieve==2.6')
+                install('jinja2==3.1.4')          // 依赖 markupsafe（Chaquopy 有 Android wheel）
+                install('apscheduler==3.10.4')     // 依赖 six/tzlocal/pytz
+                install('tzlocal==5.2')
+                install('pytz==2024.2')
+                install('six==1.17.0')
+                install('aiosqlite==0.20.0')
+                install('jieba==0.42.1')          // 本地自制纯 py wheel（含词典，约 19MB）
+                install('yt-dlp==2024.12.13')
+                install('python-dateutil==2.9.0.post0')
+                install('websockets==13.1')
+                install('packaging==24.2')
+                install('tqdm==4.67.1')
+                install('pypinyin==0.53.0')
+                install('lunardate==0.2.2')
+                install('json5==0.9.28')
+                install('json-repair==0.35.0')
+                install('feedparser==6.0.11')      // 依赖 sgmllib3k（本地自制 wheel）
+                install('sgmllib3k==1.0.0')
+                install('gmssl==3.2.2')
+                install('emoji==2.14.0')
+                install('cachetools==5.5.0')
+                install('mutagen==1.47.0')
+                install('pilmoji==2.0.5')
+                install('croniter==5.0.1')
+                install('python-docx==1.1.2')
+                install('openpyxl==3.1.5')
+                install('python-pptx==1.0.2')
+                install('XlsxWriter==3.3.5')
+                install('typing-extensions==4.16.0')
+                // Chaquopy 官方 Android wheel（原生扩展，体积可控且高频）
+                install('numpy')                  // 41 个插件：数组/向量/音频处理
+                install('cryptography')           // 26 个插件：签名/加密（b站/QQ空间等）
+                install('lxml')                   // 14 个插件：HTML/XML 解析
+                install('psutil')                 // 21 个插件：系统信息/监控
+                install('regex')                  // 正则增强（旧版用 re 代理，个别语法不兼容）
+                install('brotli')                 // 5 个插件：HTTP br 解压（aiohttp/httpx 可用）
+                install('pycryptodome')           // 5 个插件：from Crypto import ...
+                // soundfile 的 Android wheel 缺 libsndfile，导入即 OSError；改用垫片降级
             }
         }
     }
@@ -93,6 +152,8 @@ android {
 dependencies {
     // 轻量依赖：仅 OkHttp（HTTP + WebSocket），其余用系统 API
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    // 联网搜索插件：HTML/RSS 解析与纯文本提取（纯 Java，无 native 依赖）
+    implementation 'org.jsoup:jsoup:1.18.3'
     // WebView 内核升级（1.7.145）：App 内免安装把老 WebView 升到 Chromium 70+，根治机顶盒白屏。
     // 必须在任何 WebView 实例化前调 WebViewUpgrade.upgrade(UpgradeAssetSource(...))；失败静默回退系统 WebView。
     // WebView APK 放 assets/webview-upgrade.apk（从 WebViewPackage 仓库按架构下载，全架构统一打入 APK）。

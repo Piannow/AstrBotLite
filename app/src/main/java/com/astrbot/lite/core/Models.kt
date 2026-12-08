@@ -3,9 +3,21 @@ package com.astrbot.lite.core
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** 对话消息（OpenAI 兼容格式）；sender 为发送者显示名（群聊标注说话人用，不进入 API payload） */
-data class ChatMsg(val role: String, val content: String, val sender: String? = null) {
-    fun toJson(): JSONObject = JSONObject().put("role", role).put("content", content)
+/** 对话消息（OpenAI 兼容格式）；sender 为发送者显示名（群聊标注说话人用，不进入 API payload）。
+ *  toolCalls / toolCallId 用于原生工具调用：assistant 带 tool_calls，tool 结果带对应 id。 */
+data class ChatMsg(
+    val role: String,
+    val content: String,
+    val sender: String? = null,
+    val toolCalls: String? = null,
+    val toolCallId: String? = null,
+) {
+    fun toJson(): JSONObject {
+        val o = JSONObject().put("role", role).put("content", content)
+        if (!toolCalls.isNullOrBlank()) o.put("tool_calls", JSONArray(toolCalls))
+        if (!toolCallId.isNullOrBlank()) o.put("tool_call_id", toolCallId)
+        return o
+    }
 }
 
 /** 人设卡 */
@@ -70,15 +82,18 @@ data class PluginCommand(
  *  - string：单行输入框；text：多行；number：数字（int/float）
  *  - bool：开关；select：下拉框（options 候选）
  *  - list：行编辑器（每行一条，可新增/删除 = "新建框"，值存 JSON 数组）
- *  - json：结构化降级（object/dict/template_list/file → 多行 JSON 编辑，控制容量与复杂度） */
+ *  - file：文件路径列表（JSON 数组，可一次选目录批量加入文本文件）
+ *  - path：单个文件/目录绝对路径（带选择器）
+ *  - json：结构化降级（object/dict/template_list → 多行 JSON 编辑，控制容量与复杂度） */
 data class PluginConfigField(
     val key: String,
     val label: String,
     val value: String,
     val secret: Boolean = false,
     val multiLine: Boolean = false, // 长文本（如自定义人格化指令）用多行输入框
-    val type: String = "string", // string|text|number|bool|select|list|json
+    val type: String = "string", // string|text|number|bool|select|list|file|path|json
     val options: List<String> = emptyList(), // select/list 的候选项
+    val fileTypes: List<String> = emptyList(), // file 类型允许的扩展名（无点，如 txt/md）
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("key", key)
@@ -90,11 +105,16 @@ data class PluginConfigField(
         .let { o ->
             if (options.isNotEmpty()) o.put("options", JSONArray(options)) else o
         }
+        .let { o ->
+            if (fileTypes.isNotEmpty()) o.put("file_types", JSONArray(fileTypes)) else o
+        }
 
     companion object {
         fun fromJson(o: JSONObject): PluginConfigField {
             val opts = o.optJSONArray("options")
             val optList = if (opts != null) (0 until opts.length()).map { opts.optString(it) } else emptyList()
+            val ftypes = o.optJSONArray("file_types")
+            val ftypeList = if (ftypes != null) (0 until ftypes.length()).map { ftypes.optString(it) } else emptyList()
             return PluginConfigField(
                 key = o.optString("key"),
                 label = o.optString("label", o.optString("key")),
@@ -103,6 +123,7 @@ data class PluginConfigField(
                 multiLine = o.optBoolean("multiLine", false),
                 type = o.optString("type", "string").ifBlank { "string" },
                 options = optList,
+                fileTypes = ftypeList,
             )
         }
     }
@@ -240,6 +261,8 @@ data class AiPoolEntry(
     val model: String,
     val fallbackModel: String = "",
     val idleModel: String = "",
+    /** 供应商下全部可用模型（模型页展示/账号选择用）；空时回落 [model] */
+    val models: List<String> = emptyList(),
 ) {
     fun toJson(): String = org.json.JSONObject()
         .put("id", id)
@@ -249,19 +272,31 @@ data class AiPoolEntry(
         .put("model", model)
         .put("fallbackModel", fallbackModel)
         .put("idleModel", idleModel)
+        .put("models", JSONArray(models))
         .toString(2)
 
     companion object {
         fun fromJson(s: String): AiPoolEntry {
             val o = org.json.JSONObject(s)
+            val models = mutableListOf<String>()
+            val arr = o.optJSONArray("models")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val m = arr.optString(i, "").trim()
+                    if (m.isNotEmpty() && m !in models) models.add(m)
+                }
+            }
+            val model = o.optString("model", "")
+            if (models.isEmpty() && model.isNotBlank()) models.add(model)
             return AiPoolEntry(
                 id = o.optString("id", "pool_" + System.currentTimeMillis()),
                 name = o.optString("name", "未命名"),
                 baseUrl = o.optString("baseUrl", ""),
                 apiKey = o.optString("apiKey", ""),
-                model = o.optString("model", ""),
+                model = model,
                 fallbackModel = o.optString("fallbackModel", ""),
                 idleModel = o.optString("idleModel", ""),
+                models = models,
             )
         }
     }

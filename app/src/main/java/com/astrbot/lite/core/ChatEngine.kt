@@ -36,10 +36,47 @@ object ChatEngine {
         // 流式：两段数据之间的最长等待（首包/思考停顿），不是整段回复时长。
         // 1.7.246：60s → 120s。z.ai 过载时首包可能要排队 60s+，60s 会在“还没开始吐字”时判超时
         .readTimeout(120, TimeUnit.SECONDS)
-        // 整段硬上限，防止持续吐脏数据的流把线程永久占住
-        .callTimeout(300, TimeUnit.SECONDS)
+        // 不设整段总时长上限（复杂问题允许长时间生成）；防卡死靠下面的「停滞检测」+ 单次输出上限
+        .callTimeout(0, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
+
+    /** 生成停滞判定：连续这么久没有任何新内容（正文或思考）就收尾，防止服务端保持连接却不再产出 */
+    private const val STALL_MS = 180_000L
+
+    /** 单次回答最大字符数：防止模型失控重复输出把内存/上下文撑爆 */
+    private const val MAX_OUT_CHARS = 60_000
+
+    /** 原生工具调用（OpenAI 兼容格式） */
+    data class ToolCall(val id: String, val name: String, val arguments: String)
+
+    /** 一次模型调用结果：正文 + 工具调用（没有调用时 calls 为空） */
+    data class ToolChatResult(val content: String, val calls: List<ToolCall> = emptyList()) {
+        /** assistant 消息里要回传的 tool_calls JSON 数组原文 */
+        fun callsJson(): String? {
+            if (calls.isEmpty()) return null
+            val arr = JSONArray()
+            calls.forEach { c ->
+                arr.put(
+                    JSONObject()
+                        .put("id", c.id)
+                        .put("type", "function")
+                        .put(
+                            "function",
+                            JSONObject().put("name", c.name).put("arguments", c.arguments),
+                        ),
+                )
+            }
+            return arr.toString()
+        }
+    }
+
+    /** 流式增量里累积的工具调用（按 index 归并 arguments 分片） */
+    private class CallSlot {
+        var id: String = ""
+        var name: String = ""
+        val args = StringBuilder()
+    }
 
     private class HttpException(
         val code: Int,
@@ -76,7 +113,36 @@ object ChatEngine {
         val model = Config.aiModel.trim()
         if (model.isEmpty()) throw Exception("未配置模型名")
         Logs.info("[LLM] 请求 $model（消息 ${msgs.size} 条，temperature=${Config.aiTemperature}）")
-        return complete(base, apiKey, model, sanitizeMsgs(msgs), Config.aiTemperature)
+        return complete(base, apiKey, model, sanitizeMsgs(msgs), Config.aiTemperature).content
+    }
+
+    /** 原生工具调用（默认配置）：返回正文 + 本轮工具调用 */
+    fun chatWithTools(msgs: List<ChatMsg>, toolsJson: String?): ToolChatResult {
+        val base = Config.aiBaseUrl.trim().trimEnd('/')
+        if (base.isEmpty()) throw Exception("未配置 API 地址")
+        val apiKey = Config.aiApiKey.trim()
+        if (apiKey.isEmpty()) throw Exception("未配置 API Key")
+        val model = Config.aiModel.trim()
+        if (model.isEmpty()) throw Exception("未配置模型名")
+        Logs.info("[LLM] 请求 $model（消息 ${msgs.size} 条，${if (toolsJson.isNullOrBlank()) "无工具" else "原生工具"}）")
+        return complete(base, apiKey, model, sanitizeMsgs(msgs), Config.aiTemperature, toolsJson)
+    }
+
+    /** 原生工具调用（指定端点，AI 池条目用） */
+    fun chatWithToolsWith(
+        baseUrl: String,
+        apiKey: String,
+        model: String,
+        msgs: List<ChatMsg>,
+        toolsJson: String?,
+        temperature: Float = 0.8f,
+    ): ToolChatResult {
+        val base = baseUrl.trim().trimEnd('/')
+        if (base.isEmpty()) throw Exception("未配置 API 地址")
+        if (apiKey.trim().isEmpty()) throw Exception("未配置 API Key")
+        if (model.trim().isEmpty()) throw Exception("未配置模型名")
+        Logs.info("[LLM] 请求 ${model.trim()}（chatWithTools，消息 ${msgs.size} 条）")
+        return complete(base, apiKey.trim(), model.trim(), sanitizeMsgs(msgs), temperature, toolsJson)
     }
 
     /** 快捷测试 */
@@ -94,7 +160,7 @@ object ChatEngine {
         if (apiKey.trim().isEmpty()) throw Exception("未配置 API Key")
         if (model.trim().isEmpty()) throw Exception("未配置模型名")
         Logs.info("[LLM] 请求 ${model.trim()}（chatWith，消息 ${msgs.size} 条）")
-        return complete(base, apiKey.trim(), model.trim(), sanitizeMsgs(msgs), temperature)
+        return complete(base, apiKey.trim(), model.trim(), sanitizeMsgs(msgs), temperature).content
     }
 
     /**
@@ -103,7 +169,8 @@ object ChatEngine {
      * 会导致后续每一条消息都报错（表现就是“请求必定失败”）。这里发送前把空 assistant 过滤掉。
      */
     private fun sanitizeMsgs(msgs: List<ChatMsg>): List<ChatMsg> {
-        val out = msgs.filterNot { it.role == "assistant" && it.content.isBlank() }
+        // 带 tool_calls 的 assistant 即使正文为空也必须保留，否则工具循环会被破坏
+        val out = msgs.filterNot { it.role == "assistant" && it.content.isBlank() && it.toolCalls.isNullOrBlank() }
         return out.ifEmpty { msgs }
     }
 
@@ -124,14 +191,15 @@ object ChatEngine {
         model: String,
         msgs: List<ChatMsg>,
         temperature: Float,
-    ): String {
+        toolsJson: String? = null,
+    ): ToolChatResult {
         var last: Exception? = null
         var stream = true
         var triedNonStream = false
         var altBase: String? = null
         for (attempt in 1..MAX_ATTEMPTS) {
             try {
-                return attemptOnce(altBase ?: base, apiKey, model, msgs, temperature, stream)
+                return attemptOnce(altBase ?: base, apiKey, model, msgs, temperature, stream, toolsJson)
             } catch (e: HttpException) {
                 last = e
                 // 个别网关不接受 stream —— 400/422 时改用非流式再试一次，避免“原本能用被流式改坏”
@@ -202,7 +270,8 @@ object ChatEngine {
         msgs: List<ChatMsg>,
         temperature: Float,
         stream: Boolean,
-    ): String {
+        toolsJson: String?,
+    ): ToolChatResult {
         val wait = pauseUntil - System.currentTimeMillis()
         if (wait > 0) {
             Logs.info("[LLM] 上次 429 冷却中，等待 ${wait / 1000}s 后再发请求")
@@ -212,7 +281,7 @@ object ChatEngine {
                 Thread.currentThread().interrupt()
             }
         }
-        return attemptOnceInner(base, apiKey, model, msgs, temperature, stream)
+        return attemptOnceInner(base, apiKey, model, msgs, temperature, stream, toolsJson)
     }
 
     private fun attemptOnceInner(
@@ -222,7 +291,8 @@ object ChatEngine {
         msgs: List<ChatMsg>,
         temperature: Float,
         stream: Boolean,
-    ): String {
+        toolsJson: String?,
+    ): ToolChatResult {
         val arr = JSONArray()
         msgs.forEach { arr.put(it.toJson()) }
         val body = JSONObject()
@@ -230,6 +300,11 @@ object ChatEngine {
             .put("messages", arr)
             .put("temperature", temperature.toDouble())
             .put("stream", stream)
+        // 原生工具调用：把工具 schema 交给模型，由它按规则自己决定调用
+        if (!toolsJson.isNullOrBlank()) {
+            body.put("tools", JSONArray(toolsJson))
+            body.put("tool_choice", "auto")
+        }
         // 对齐 AstrBot：流式时要求附带 usage 帧（stream_options.include_usage）
         // Workers AI 的兼容层不认这个字段，跳过
         if (stream && !isCfAiBase(base)) {
@@ -285,17 +360,26 @@ object ChatEngine {
                     ""
                 }
                 val text = firstLine + (if (rest.isEmpty()) "" else "\n" + rest)
-                val content = parseNonStream(text)
+                val result = parseNonStream(text)
                 val cost = (System.currentTimeMillis() - t0) / 1000
-                Logs.info("[LLM] 响应 ${cost}s（非流式），输出 ${content.length} 字")
-                return content
+                Logs.info(
+                    "[LLM] 响应 ${cost}s（非流式），输出 ${result.content.length} 字" +
+                        if (result.calls.isEmpty()) "" else "，工具调用 ${result.calls.size} 个",
+                )
+                return result
             }
 
             val sb = StringBuilder()
+            val slots = java.util.TreeMap<Int, CallSlot>()
             var lines = 0
             var finish = ""
             var reasoningChars = 0
             var gotContent = false
+            var lastProgressAt = System.currentTimeMillis()
+            var lastTotal = 0
+            var truncated = false
+            var completed = false
+            var interrupted = false
             var line: String? = firstLine
             try {
                 while (line != null) {
@@ -309,13 +393,14 @@ object ChatEngine {
                     if (data == "[DONE]") break
                     if (data.isNotEmpty()) {
                         val rsn = IntArray(1)
-                        val fr = collectDelta(data, sb, rsn)
+                        val fr = collectDelta(data, sb, rsn, slots)
                         reasoningChars += rsn[0]
                         // 收到 finish_reason 就已经收齐了：立即收尾，不等 [DONE]
                         // （有的网关不发 [DONE]/不主动关流，干等会一直卡到 120s 读超时）
                         if (fr.isNotBlank()) {
                             finish = fr
                             done = true
+                            completed = true
                         }
                     }
                     lines++
@@ -329,11 +414,31 @@ object ChatEngine {
                         Logs.info("[LLM] 思考中：$lines 帧 / $reasoningChars 字（${cost}s）")
                     }
                     if (done) break
+                    // 进度检测：正文/思考/工具参数任一新内容都算活动；长时间零增长说明对方保持连接但不再产出
+                    val total = sb.length + reasoningChars + slots.values.sumOf { it.args.length }
+                    if (total > lastTotal) {
+                        lastTotal = total
+                        lastProgressAt = System.currentTimeMillis()
+                    } else if (System.currentTimeMillis() - lastProgressAt > STALL_MS) {
+                        throw IOException("生成停滞 ${STALL_MS / 1000}s（已输出 ${sb.length} 字）")
+                    }
+                    // 输出上限：防止模型陷入重复输出死循环
+                    if (sb.length > MAX_OUT_CHARS) {
+                        Logs.warn("[LLM] 输出超过 $MAX_OUT_CHARS 字，已截断")
+                        truncated = true
+                        break
+                    }
                     line = source.readUtf8Line()
                 }
             } catch (e: IOException) {
-                // 已收到部分内容：当作成功返回（断流重试会重复已输出的文字）
-                if (sb.isNotEmpty()) {
+                // 没收到 finish_reason 就断流：短片段大概率是“半截思考”（模型话没说完就被掐断），
+                // 整段重试比把半截话当最终回答更合理；长文本才按部分结果返回并标注“不完整”
+                if (!completed && slots.isEmpty() && sb.length < 400) {
+                    Logs.warn("[LLM] 流式中断且仅收到 ${sb.length} 字（${e.message}），重试整段")
+                    throw e
+                }
+                if (sb.isNotEmpty() || slots.isNotEmpty()) {
+                    interrupted = !completed && slots.isEmpty()
                     Logs.warn("[LLM] 流式断流，已收到 ${sb.length} 字，按部分结果返回：${e.message}")
                 } else {
                     throw e
@@ -344,18 +449,43 @@ object ChatEngine {
             if (rawText.length - content.length > 20) {
                 Logs.debug("[LLM] 已剥离思考内容 ${rawText.length - content.length} 字（<think> 标签）")
             }
-            // 200 但内容为空（服务端只回了 role/心跳帧，或 reasoning 用尽）→ 当可重试失败，
-            // 否则上层会回“AI 返回空内容”的兜底文案（用户实测：glm 偶发一次空包后直接兜底）
-            if (content.isEmpty()) {
+            // 工具调用时正文可以为空（模型直接决定调工具），只有两者都没有才算空包
+            val calls = toToolCalls(slots)
+            if (content.isEmpty() && calls.isEmpty()) {
                 throw IOException("模型返回空内容（流式 $lines 帧，finish=${finish.ifBlank { "无" }}）")
             }
             val cost = (System.currentTimeMillis() - t0) / 1000
-            Logs.info("[LLM] 响应 ${cost}s（流式 $lines 帧），输出 ${content.length} 字")
-            return content
+            Logs.info(
+                "[LLM] 响应 ${cost}s（流式 $lines 帧），输出 ${content.length} 字" +
+                    if (calls.isEmpty()) "" else "，工具调用 ${calls.size} 个",
+            )
+            // 被输出上限或模型 token 上限截断时明确标注，避免用户以为是完整回答
+            val out = when {
+                truncated || finish == "length" -> content + "\n…（内容过长已截断）"
+                interrupted -> content + "\n…（连接中断，回答可能不完整）"
+                else -> content
+            }
+            return ToolChatResult(out, calls)
         }
     }
 
-    private fun collectDelta(data: String, sb: StringBuilder, reasoning: IntArray): String {
+    /** 流式累积的槽位 → 有序工具调用列表（过滤掉没有名字的空槽） */
+    private fun toToolCalls(slots: Map<Int, CallSlot>): List<ToolCall> = slots.values
+        .filter { it.name.isNotBlank() }
+        .map {
+            ToolCall(
+                id = it.id.ifBlank { "call_${it.name}_${System.nanoTime()}" },
+                name = it.name,
+                arguments = it.args.toString().ifBlank { "{}" },
+            )
+        }
+
+    private fun collectDelta(
+        data: String,
+        sb: StringBuilder,
+        reasoning: IntArray,
+        slots: MutableMap<Int, CallSlot>,
+    ): String {
         try {
             val o = JSONObject(data)
             val err = o.optJSONObject("error")
@@ -378,6 +508,26 @@ object ChatEngine {
                     val c = delta.optString("content", "")
                     if (c.isNotEmpty()) sb.append(c)
                 }
+                // 原生工具调用增量：同一 index 的 arguments 是分片，需要累加
+                val tcs = delta.optJSONArray("tool_calls") ?: continue
+                for (j in 0 until tcs.length()) {
+                    val tc = tcs.optJSONObject(j) ?: continue
+                    val idx = tc.optInt("index", j)
+                    val slot = slots.getOrPut(idx) { CallSlot() }
+                    val id = tc.optString("id", "")
+                    if (id.isNotBlank()) slot.id = id
+                    val fn = tc.optJSONObject("function") ?: continue
+                    val name = fn.optString("name", "")
+                    if (name.isNotBlank()) slot.name = name
+                    val args = fn.optString("arguments", "")
+                    if (args.isNotEmpty()) {
+                        // 正常网关发分片；个别网关每帧发完整快照——已收齐一个对象又收到 "{" 开头时按新快照处理
+                        if (args.startsWith("{") && slot.args.isNotEmpty() && slot.args.last() == '}') {
+                            slot.args.clear()
+                        }
+                        slot.args.append(args)
+                    }
+                }
             }
             return fr
         } catch (e: HttpException) {
@@ -388,7 +538,7 @@ object ChatEngine {
         }
     }
 
-    private fun parseNonStream(text: String): String {
+    private fun parseNonStream(text: String): ToolChatResult {
         val obj = try {
             JSONObject(text)
         } catch (e: Exception) {
@@ -400,11 +550,28 @@ object ChatEngine {
             if (err.isNotBlank()) throw IOException("模型返回错误：${err.take(200)}")
             throw IOException("模型返回为空：${text.take(160)}")
         }
-        val content = stripThinking(
-            (choices.optJSONObject(0)?.optJSONObject("message")?.optString("content") ?: ""),
-        )
-        if (content.isEmpty()) throw IOException("模型返回空内容（非流式）")
-        return content
+        val msg = choices.optJSONObject(0)?.optJSONObject("message")
+        val content = stripThinking(msg?.optString("content") ?: "")
+        // 非流式的 tool_calls 是完整数组，不需要拼分片
+        val calls = mutableListOf<ToolCall>()
+        val tcs = msg?.optJSONArray("tool_calls")
+        if (tcs != null) {
+            for (j in 0 until tcs.length()) {
+                val tc = tcs.optJSONObject(j) ?: continue
+                val fn = tc.optJSONObject("function") ?: continue
+                val name = fn.optString("name", "")
+                if (name.isBlank()) continue
+                calls.add(
+                    ToolCall(
+                        id = tc.optString("id", "").ifBlank { "call_${name}_${System.nanoTime()}" },
+                        name = name,
+                        arguments = fn.optString("arguments", "").ifBlank { "{}" },
+                    ),
+                )
+            }
+        }
+        if (content.isEmpty() && calls.isEmpty()) throw IOException("模型返回空内容（非流式）")
+        return ToolChatResult(content, calls)
     }
 
     // ---------- 思考标签剥离（对齐 AstrBot 的 <think>/<thinking> 处理） ----------

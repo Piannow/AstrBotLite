@@ -31,6 +31,14 @@ class PluginWebUiActivity : Activity() {
     /** 当前页面 URL（重建时重新加载） */
     private var pageUrl: String? = null
 
+    /**
+     * 1.7.320：当前顶层页面是否本机插件页。
+     * 插件允许在 WebView 内打开外链，但 JS 桥能调任意插件 API，
+     * 外部页面调用必须拒绝（只信本机 127.0.0.1:{port} 页面）。
+     */
+    @Volatile
+    private var pageIsLocal: Boolean = false
+
     /** WebView 的父容器（重建时挂回去；E5 起正常路径为 FrameLayout，可叠蓝球；自测页仍为 LinearLayout） */
     private var pageContainer: android.view.ViewGroup? = null
 
@@ -308,10 +316,54 @@ class PluginWebUiActivity : Activity() {
                 java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20")
             }
         }
-        val url = "http://127.0.0.1:$port/$pid$relEnc/index.html"
-        pageUrl = url
-        Logs.info("[WebUI] $pid → $url")
-        web?.loadUrl(url)
+        // 1.7.322：多视图插件（views/ 下多个 index.html）旧版拼 /views/index.html → 404。
+        // 这里弹出视图选择；单视图直接进，零视图仍按原逻辑展示错误页。
+        val subs = if (!java.io.File(webRoot, "index.html").isFile) {
+            webRoot.listFiles()?.filter {
+                it.isDirectory && java.io.File(it, "index.html").isFile && !it.name.startsWith(".")
+            }?.sortedBy { it.name }.orEmpty()
+        } else {
+            emptyList()
+        }
+        if (subs.size > 1) {
+            val names = subs.map { it.name }.toTypedArray()
+            android.app.AlertDialog.Builder(this)
+                .setTitle("选择插件视图")
+                .setItems(names) { _, idx ->
+                    val subEnc = java.net.URLEncoder.encode(names[idx], "UTF-8").replace("+", "%20")
+                    val url = "http://127.0.0.1:$port/$pid$relEnc/$subEnc/index.html"
+                    pageUrl = url
+                    Logs.info("[WebUI] $pid → $url")
+                    web?.loadUrl(url)
+                }
+                .setOnCancelListener { finish() }
+                .showFitted(this)
+        } else {
+            val url = if (subs.size == 1) {
+                val subEnc = java.net.URLEncoder.encode(subs[0].name, "UTF-8").replace("+", "%20")
+                "http://127.0.0.1:$port/$pid$relEnc/$subEnc/index.html"
+            } else {
+                "http://127.0.0.1:$port/$pid$relEnc/index.html"
+            }
+            pageUrl = url
+            Logs.info("[WebUI] $pid → $url")
+            web?.loadUrl(url)
+        }
+    }
+
+    /** 1.7.320：是否为宿主本机插件页（127.0.0.1/localhost/[::1] + 本地服务端口） */
+    private fun isLocalPageUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return try {
+            val u = android.net.Uri.parse(url)
+            val scheme = (u.scheme ?: "").lowercase()
+            val host = (u.host ?: "").lowercase()
+            scheme == "http" &&
+                (host == "127.0.0.1" || host == "localhost" || host == "::1") &&
+                u.port == LocalWebServer.port
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**
@@ -322,6 +374,17 @@ class PluginWebUiActivity : Activity() {
     inner class NativeBridge {
         @android.webkit.JavascriptInterface
         fun post(cmd: String?, param: String?) {
+            // 1.7.320：只允许本机插件页调用 JS 桥。插件页可能跳转到外部链接（登录/授权），
+            // 外部页面同样能看到 window.webview，必须在入口按顶层页面来源拒绝。
+            val curUrl = try {
+                web?.url
+            } catch (_: Exception) {
+                null
+            }
+            if (!pageIsLocal || (curUrl != null && !isLocalPageUrl(curUrl))) {
+                Logs.warn("[Web桥-JS] 拒绝非本机页面调用 cmd=$cmd url=$curUrl")
+                return
+            }
             // 自测通道（1.7.97）：ping 不经插件，直接回推——单独验证桥本身通不通
             if (cmd == "ping") {
                 try {
@@ -339,6 +402,46 @@ class PluginWebUiActivity : Activity() {
                     }
                 } catch (e: Exception) {
                     Logs.warn("[Web桥-JS] ping 失败: ${e.message}")
+                }
+                return
+            }
+            // 1.7.322：文件下载（bridge.download）—— JS 取到原始字节后交给 Native 写入下载目录。
+            // 旧版直接 reject；市场里 23 个插件用 bridge.download 导出备份/日志/图片。
+            if (cmd == "savefile") {
+                try {
+                    val o = org.json.JSONObject(param ?: "{}")
+                    val callId = o.optLong("callId", -1)
+                    val name = o.optString("filename", "download.bin")
+                    val b64 = o.optString("data_b64", "")
+                    if (callId < 0 || b64.isBlank()) {
+                        Logs.warn("[Web桥-JS] savefile 参数不全")
+                        return
+                    }
+                    bridgePool.execute {
+                        val result = try {
+                            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                            if (bytes.size > 64 * 1024 * 1024) throw IllegalStateException("文件超过 64MB")
+                            val saved = saveToDownloads(name, bytes)
+                            org.json.JSONObject().put("ok", "true")
+                                .put("payload", org.json.JSONObject().put("filename", saved))
+                                .toString()
+                        } catch (e: Exception) {
+                            org.json.JSONObject().put("ok", "false")
+                                .put("error", e.message ?: "保存文件失败").toString()
+                        }
+                        runOnUiThread {
+                            try {
+                                web?.evaluateJavascript(
+                                    "window.__djcb && window.__djcb($callId, ${org.json.JSONObject.quote(result)});",
+                                    null,
+                                )
+                            } catch (e: Exception) {
+                                Logs.warn("[Web桥-JS] savefile 回推失败: ${e.message}")
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Logs.warn("[Web桥-JS] savefile 解析失败: ${e.message}")
                 }
                 return
             }
@@ -381,6 +484,53 @@ class PluginWebUiActivity : Activity() {
             } catch (e: Exception) {
                 Logs.warn("[Web桥-JS] post 解析失败: ${e.message}")
             }
+        }
+    }
+
+    /** 1.7.322：把 bridge.download 的字节写到系统下载目录（API 29+ 走 MediaStore；旧版回退私有目录） */
+    private fun saveToDownloads(name: String, bytes: ByteArray): String {
+        val safe = try {
+            java.io.File(name).name
+        } catch (_: Exception) {
+            name
+        }.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "download.bin" }
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                val cv = android.content.ContentValues()
+                cv.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, safe)
+                cv.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                cv.put(
+                    android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_DOWNLOADS,
+                )
+                val uri = contentResolver.insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    cv,
+                ) ?: throw IllegalStateException("无法创建下载记录")
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IllegalStateException("无法写入下载文件")
+                Logs.info("[Web桥-JS] 文件已保存到下载目录：$safe（${bytes.size} 字节）")
+                return safe
+            } catch (e: Exception) {
+                Logs.warn("[Web桥-JS] MediaStore 保存失败，回退私有目录：${e.message}")
+            }
+        }
+        val dir = java.io.File(
+            android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+            "",
+        )
+        try {
+            if (!dir.exists()) dir.mkdirs()
+            val f = java.io.File(dir, safe)
+            f.writeBytes(bytes)
+            Logs.info("[Web桥-JS] 文件已保存：${f.absolutePath}（${bytes.size} 字节）")
+            return f.absolutePath
+        } catch (e: Exception) {
+            val f = java.io.File(getExternalFilesDir(null), "downloads/$safe")
+            f.parentFile?.mkdirs()
+            f.writeBytes(bytes)
+            Logs.info("[Web桥-JS] 文件已保存到应用目录：${f.absolutePath}")
+            return f.absolutePath
         }
     }
 
@@ -474,8 +624,44 @@ class PluginWebUiActivity : Activity() {
             }
         }
         webViewClient = object : android.webkit.WebViewClient() {
+            /**
+             * 1.7.320：插件访问外部链接是常见需求（登录/授权/文档/图床），http(s) 外链
+             * 允许在当前 WebView 内打开；安全由两层保证：
+             * - NativeBridge.post 只接受本机顶层页面调用（外部页面调用直接拒绝）
+             * - 本地 HTTP 服务校验 Host/Origin（外部页面 fetch 127.0.0.1 一律 403）
+             * 其余危险 scheme（file/content/javascript/intent）仍然拦截。
+             */
+            override fun shouldOverrideUrlLoading(
+                view: android.webkit.WebView?,
+                url: String?,
+            ): Boolean {
+                val u = url ?: return true
+                return try {
+                    val uri = android.net.Uri.parse(u)
+                    val scheme = (uri.scheme ?: "").lowercase()
+                    when {
+                        scheme == "http" || scheme == "https" -> false // WebView 内访问
+                        scheme == "mailto" || scheme == "tel" || scheme == "sms" -> {
+                            try {
+                                startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, uri))
+                            } catch (e: Exception) {
+                                Logs.warn("[WebUI] 外链打开失败: ${e.message}")
+                            }
+                            true
+                        }
+                        else -> {
+                            Logs.warn("[WebUI] 已拦截非 http(s) 跳转: $scheme")
+                            true
+                        }
+                    }
+                } catch (_: Exception) {
+                    true
+                }
+            }
+
             override fun onPageStarted(view: android.webkit.WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                pageIsLocal = isLocalPageUrl(url)
                 // 未捕获异常/未处理 Promise 拒绝 → console.error → 被 onConsoleMessage 接住
                 view?.evaluateJavascript(
                     "window.onerror=function(m,s,l){console.error('UNCAUGHT: '+m+' @'+s+':'+l);return false;};" +
@@ -496,6 +682,28 @@ class PluginWebUiActivity : Activity() {
                 view?.evaluateJavascript(probe) { r ->
                     Logs.info("[WebUI] 页面自检: $r")
                 }
+                view?.evaluateJavascript("window.__bridgeAlive = true", null)
+                startHealthCheck()
+            }
+
+            /**
+             * 1.7.306：渲染进程崩溃兜底。插件页面（3D 小屋 / 数十个脚本）在内存紧张的设备上
+             * 可能把 WebView 渲染进程撑崩；不处理时系统会连带杀掉整个 App（用户表现：点开
+             * 插件页面直接闪退/卡死）。返回 true 表示已处理，App 保活并显示可重试的提示页。
+             */
+            override fun onRenderProcessGone(
+                view: android.webkit.WebView?,
+                detail: android.webkit.RenderProcessGoneDetail?,
+            ): Boolean {
+                Logs.err("[WebUI] 渲染进程崩溃（didCrash=${detail?.didCrash()}），已拦截避免 App 崩溃")
+                try {
+                    (view?.parent as? android.view.ViewGroup)?.removeView(view)
+                    view?.destroy()
+                } catch (_: Throwable) {
+                }
+                if (web === view) web = null
+                showRendererCrashPage()
+                return true
             }
         }
         // 1.7.96 通道B（参考 webprogress 回调制）：window.webview.post(cmd, json) void 调用，
@@ -773,15 +981,41 @@ class PluginWebUiActivity : Activity() {
         }
         pageUrl = url
         Logs.info("[WebUI] 重建完成 → $url")
+        // 1.7.306：不再二次 setWebViewClient——旧版会覆盖 createWebView 里带崩溃兜底/
+        // console 捕获的 client，onRenderProcessGone 失效后渲染进程一崩就整 App 退出。
         wv.loadUrl(url)
-        // 页面加载完成后注入桥存活标记 + 启动健康检查
-        wv.setWebViewClient(object : android.webkit.WebViewClient() {
-            override fun onPageFinished(view: android.webkit.WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                view?.evaluateJavascript("window.__bridgeAlive = true", null)
-                startHealthCheck()
+    }
+
+    /** 1.7.306：渲染进程崩溃后的轻量提示页（不依赖 WebView，点击重试） */
+    private fun showRendererCrashPage() {
+        val container = pageContainer ?: return
+        try {
+            val tv = android.widget.TextView(this).apply {
+                text = "页面渲染进程已崩溃（多为内存不足）。\n\n点击这里重新加载"
+                textSize = 16f
+                gravity = android.view.Gravity.CENTER
+                setPadding(32, 32, 32, 32)
+                setTextColor(0xFFECEFF1.toInt())
+                setBackgroundColor(0xFF1B2226.toInt())
+                setOnClickListener {
+                    try {
+                        container.removeAllViews()
+                    } catch (_: Throwable) {
+                    }
+                    web = null
+                    rebuildWebIfNeeded()
+                }
             }
-        })
+            container.addView(
+                tv,
+                android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        } catch (e: Throwable) {
+            Logs.warn("[WebUI] 崩溃提示页显示失败: ${e.message}")
+        }
     }
 
     private fun rebuildWebIfNeeded() {

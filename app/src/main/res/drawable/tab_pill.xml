@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 底部页签选中态：浅主色圆角胶囊（四周内缩，避免整格铺满的块状感） -->
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="8dp"
+    android:insetRight="8dp"
+    android:insetTop="4dp"
+    android:insetBottom="4dp">
+    <shape android:shape="rectangle">
+        <solid android:color="@color/primarySoft" />
+        <corners android:radius="14dp" />
+    </shape>
+</inset>

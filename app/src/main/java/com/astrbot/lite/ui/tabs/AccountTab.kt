@@ -5,9 +5,12 @@ import android.app.AlertDialog
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -16,6 +19,7 @@ import android.widget.Toast
 import com.astrbot.lite.R
 import com.astrbot.lite.core.Account
 import com.astrbot.lite.core.AccountManager
+import com.astrbot.lite.core.AiPool
 import com.astrbot.lite.core.PersonaManager
 import com.astrbot.lite.service.BotService
 
@@ -28,6 +32,9 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var gridContainer: LinearLayout
     private lateinit var tvCount: TextView
+
+    /** 上次渲染的账号卡内容签名：3 秒轮询内容没变就不重建，避免焦点被反复重置 */
+    private var lastCardsSignature = ""
     private val refreshRunnable = object : Runnable {
         override fun run() {
             updateCards()
@@ -92,12 +99,58 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
         updateCards()
     }
 
+    /** 横竖屏切换后按新宽度重排卡片（1.7.385）：窄屏单列，宽屏保持双列 */
+    fun relayout() {
+        lastCardsSignature = ""
+        updateCards()
+        focusFirstCard()
+    }
+
+    /** 进入账号页时焦点落在第一张账号卡，而不是卡内的「模型」行；按下键再进入模型行 */
+    fun focusFirstCard() {
+        post {
+            val first = AccountManager.loadAll().firstOrNull()
+            val target = if (first != null) {
+                gridContainer.findViewWithTag<View>("acc:" + first.id)
+            } else {
+                gridContainer.findViewWithTag<View>("add")
+            }
+            target?.requestFocus()
+        }
+    }
+
     private fun updateCards() {
         if (!::gridContainer.isInitialized) return
         val accounts = AccountManager.loadAll()
+        // 内容签名：在线状态/模型选择/人设/激活账号都没变时不重建，焦点自然保持稳定
+        val personaName = try {
+            PersonaManager.active().name
+        } catch (_: Throwable) {
+            ""
+        }
+        val sig = buildString {
+            append("active=").append(AccountManager.activeId()).append("|persona=").append(personaName)
+            val def = AiPool.effectiveChatEntry()
+            append("|pool=").append(AiPool.list().size).append(',').append(def?.id.orEmpty())
+                .append(',').append(def?.name.orEmpty()).append(',').append(def?.let { AiPool.defaultModelOf(it) }.orEmpty())
+            for (a in accounts) {
+                val e = BotService.engines()[a.id]
+                append("|").append(a.id).append(',').append(a.name).append(',').append(a.appId)
+                    .append(',').append(a.env).append(',').append(a.chatEntryId).append(',').append(a.chatModel)
+                    .append(',').append(e?.isOnline).append(',').append(e?.isRunning)
+                    .append(',').append(e?.lastErrorDetail.orEmpty().take(40))
+            }
+        }
+        if (sig == lastCardsSignature) return
+        lastCardsSignature = sig
+        // 重建前记下当前焦点（账号卡/模型行）的稳定标记，重建后恢复，
+        // 否则遥控器焦点会被踢走（用户实测「焦点很不对劲」）
+        val focused = gridContainer.findFocus()
+        val focusTag = focused?.tag as? String
         tvCount.text = accounts.size.toString() + " 个账号"
         gridContainer.removeAllViews()
 
+        val cols = if (com.astrbot.lite.ui.ScreenUtil.isNarrow(context)) 1 else 2
         var i = 0
         while (i < accounts.size) {
             val row = LinearLayout(context).apply {
@@ -106,7 +159,7 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
             }
             gridContainer.addView(row)
 
-            for (j in 0..1) {
+            for (j in 0 until cols) {
                 if (i + j < accounts.size) {
                     val acc = accounts[i + j]
                     val card = buildAccountCard(acc)
@@ -117,14 +170,15 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
                             LinearLayout.LayoutParams.WRAP_CONTENT,
                             1f,
                         ).apply {
-                            if (j == 0) marginEnd = dp(6) else marginStart = dp(6)
+                            if (j > 0) marginStart = dp(6)
+                            if (j < cols - 1) marginEnd = dp(6)
                         },
                     )
                 } else {
                     row.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
                 }
             }
-            i += 2
+            i += cols
         }
 
         val addRow = LinearLayout(context).apply { orientation = HORIZONTAL }
@@ -135,29 +189,43 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
                 0,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 1f,
-            ).apply { marginEnd = dp(6) },
+            ).apply { if (cols > 1) marginEnd = dp(6) },
         )
-        addRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(6) })
-        post { com.astrbot.lite.ui.DpadFocus.apply(gridContainer) }
+        if (cols > 1) {
+            addRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f).apply { marginStart = dp(6) })
+        }
+        post {
+            com.astrbot.lite.ui.DpadFocus.apply(gridContainer)
+            if (focusTag != null) {
+                gridContainer.findViewWithTag<View>(focusTag)?.requestFocus()
+                    ?: com.astrbot.lite.ui.DpadFocus.firstFocusable(gridContainer)?.requestFocus()
+            }
+        }
     }
 
     private fun buildAccountCard(acc: Account): View {
-        val online = BotService.engines()[acc.id]?.isRunning == true
-        val active = acc.id == AccountManager.activeId()
+        // 1.7.299：在线 = 网关鉴权成功（READY），连接中 = 引擎在跑但还没 READY。
+        // 旧版直接用 isRunning，AppID/Secret 无效时也显示“在线”。
+        val eng = BotService.engines()[acc.id]
+        val online = eng?.isOnline == true
+        // 已出现连接错误（如凭证无效）→ 直接显示离线；只有“还没报过错”时才显示连接中
+        val connecting = !online && eng?.isRunning == true && eng.lastErrorDetail.isBlank()
 
         val card = LinearLayout(context).apply {
             orientation = VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
+            tag = "acc:" + acc.id
+            // 1.7.404：不再用蓝框标记"激活账号"——用户未主动选择时容易被误认为选中态；
+            // 所有账号卡统一细边框，激活与否不影响卡片外观
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(color(R.color.card))
                 cornerRadius = 12 * resources.displayMetrics.density
-                setStroke(
-                    if (active) dp(2) else dp(1),
-                    if (active) color(R.color.colorPrimary) else color(R.color.divider),
-                )
+                setStroke(dp(1), color(R.color.divider))
             }
             isClickable = true
             isFocusable = true
+            isFocusableInTouchMode = true
+            clickOnTouch(this)
             setOnClickListener { openAccountMenu(acc) }
             com.astrbot.lite.ui.DpadFocus.highlightGroup(this)
         }
@@ -173,7 +241,7 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
         )
 
         card.addView(kvRow("环境", if (acc.env == "sandbox") "沙箱" else "正式"))
-        card.addView(kvRowStatus("在线状态", online))
+        card.addView(kvRowStatus("在线状态", online, connecting))
         card.addView(kvRow("AppID", maskAppId(acc.appId)))
         val persona = try {
             PersonaManager.active().name
@@ -181,35 +249,232 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
             "—"
         }
         card.addView(kvRow("人设卡", persona))
+        val (modelRow, modelValue) = buildModelRow(acc)
+        card.addView(modelRow)
+        // 方向键：卡片上按下 → 进入模型行；模型行上按上 → 回到卡片
+        card.setOnKeyListener { _, keyCode, event ->
+            if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN && card.isFocused()) {
+                modelValue.requestFocus()
+                true
+            } else {
+                false
+            }
+        }
+        modelValue.setOnKeyListener { _, keyCode, event ->
+            if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                card.requestFocus()
+                true
+            } else {
+                false
+            }
+        }
 
         return card
+    }
+
+    private fun buildModelRow(acc: Account): Pair<View, TextView> {
+        val row = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(3), 0, dp(3))
+        }
+        row.addView(
+            TextView(context).apply {
+                text = "模型"
+                textSize = 11f
+                setTextColor(color(R.color.textSub))
+                width = dp(60)
+            },
+        )
+        val explicit = acc.chatEntryId.isNotBlank()
+        val value = TextView(context).apply {
+            text = modelLabel(acc) + "  ›"
+            textSize = 12f
+            setTextColor(if (explicit) color(R.color.colorPrimary) else color(R.color.textMain))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            tag = "model:" + acc.id
+            isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            com.astrbot.lite.ui.DpadFocus.highlight(this)
+            clickOnTouch(this)
+            setOnClickListener { showModelChooser(acc) }
+        }
+        row.addView(
+            value,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        return row to value
+    }
+
+    private fun modelLabel(acc: Account): String {
+        if (acc.chatEntryId.isBlank()) {
+            val def = AiPool.effectiveChatEntry()
+            return if (def == null) {
+                "跟随默认（未配置）"
+            } else {
+                "跟随默认 · ${def.name} · " + AiPool.defaultModelOf(def).ifBlank { "未配置模型" }
+            }
+        }
+        val entry = AiPool.get(acc.chatEntryId)
+            ?: return "供应商已删除，回退默认"
+        return entry.name + " · " + acc.chatModel.ifBlank { AiPool.defaultModelOf(entry) }.ifBlank { "未配置模型" }
+    }
+
+    /** 账号级模型选择：顶部供应商横向排列，各自列出全部模型，点一下即选用 */
+    private fun showModelChooser(acc: Account) {
+        val entries = AiPool.list().filter {
+            it.baseUrl.isNotBlank() && it.apiKey.isNotBlank() && AiPool.modelsOf(it).isNotEmpty()
+        }
+        if (entries.isEmpty()) {
+            AlertDialog.Builder(act)
+                .setTitle("选择模型")
+                .setMessage("还没有可用的供应商。请先到「模型」页添加供应商和模型。")
+                .setPositiveButton("去模型页") { _, _ ->
+                    (act as? com.astrbot.lite.ui.MainActivity)?.switchTab(com.astrbot.lite.ui.MainActivity.TAB_MODEL)
+                }
+                .setNegativeButton("取消", null)
+                .show()
+            return
+        }
+        val col = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        val def = AiPool.effectiveChatEntry()
+        val followRow = TextView(context).apply {
+            text = (if (acc.chatEntryId.isBlank()) "✓ " else "") +
+                "跟随默认" + (if (def == null) "（未配置）" else " · ${def.name} · " + AiPool.defaultModelOf(def).ifBlank { "未配置模型" })
+            textSize = 13f
+            setTextColor(if (acc.chatEntryId.isBlank()) color(R.color.colorPrimary) else color(R.color.textMain))
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            isFocusable = true
+            isFocusableInTouchMode = true
+            com.astrbot.lite.ui.DpadFocus.highlight(this)
+            clickOnTouch(this)
+            setOnClickListener {
+                AccountManager.setChat(acc.id, "", "")
+                updateCards()
+                dismissDialog()
+                focusModelRow(acc.id)
+            }
+        }
+        col.addView(followRow)
+        col.addView(
+            TextView(context).apply {
+                text = "选择供应商与模型："
+                textSize = 11f
+                setTextColor(color(R.color.textSub))
+                setPadding(0, dp(4), 0, dp(2))
+            },
+        )
+        val h = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val providerRow = LinearLayout(context).apply { orientation = HORIZONTAL }
+        for (e in entries) {
+            val column = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+            }
+            val usingProvider = acc.chatEntryId == e.id
+            column.addView(
+                TextView(context).apply {
+                    text = (if (usingProvider) "✓ " else "") + e.name
+                    textSize = 13f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setTextColor(if (usingProvider) color(R.color.colorPrimary) else color(R.color.textMain))
+                    setPadding(0, dp(2), 0, dp(4))
+                },
+            )
+            val current = if (usingProvider) acc.chatModel.ifBlank { AiPool.defaultModelOf(e) } else ""
+            for (m in AiPool.modelsOf(e)) {
+                val selected = usingProvider && m == current
+                column.addView(
+                    TextView(context).apply {
+                        text = (if (selected) "✓ " else "") + m
+                        textSize = 12f
+                        setTextColor(if (selected) color(R.color.colorPrimary) else color(R.color.textMain))
+                        setPadding(dp(4), dp(6), dp(4), dp(6))
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        com.astrbot.lite.ui.DpadFocus.highlight(this)
+                        clickOnTouch(this)
+                        setOnClickListener {
+                            AccountManager.setChat(acc.id, e.id, m)
+                            updateCards()
+                            dismissDialog()
+                            focusModelRow(acc.id)
+                        }
+                    },
+                    LinearLayout.LayoutParams(dp(160), LinearLayout.LayoutParams.WRAP_CONTENT),
+                )
+            }
+            providerRow.addView(column)
+        }
+        h.addView(
+            providerRow,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        col.addView(h)
+        // 供应商列横向排列、每列纵向多行：用网格顺序导航，左右在同列相邻、上下按视觉顺序，
+        // 避免默认几何搜索把「跟随默认」（横跨全宽、中心居中）的下键算到中间列的 gpt-4o-mini
+        com.astrbot.lite.ui.DpadFocus.chainGrid(col)
+        val scroll = com.astrbot.lite.ui.DpadFocus.DragScrollView(context).apply {
+            // 滚轮 + 按住拖动（onInterceptTouchEvent）都能滚动弹窗内容
+            com.astrbot.lite.ui.DpadFocus.enableInnerScroll(this)
+        }
+        scroll.addView(col)
+        val dlg = AlertDialog.Builder(act)
+            .setTitle("选择模型 · " + acc.name)
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .create()
+        modelChooserDialog = dlg
+        dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
+            dlg.getButton(AlertDialog.BUTTON_NEGATIVE)?.apply {
+                isFocusable = true
+                isFocusableInTouchMode = true
+                com.astrbot.lite.ui.DpadFocus.highlight(this)
+                clickOnTouch(this)
+            }
+            followRow.requestFocus()
+        }
+        dlg.show()
+    }
+
+    private var modelChooserDialog: AlertDialog? = null
+
+    private fun dismissDialog() {
+        modelChooserDialog?.dismiss()
+        modelChooserDialog = null
+    }
+
+    /** 选完模型后把遥控器焦点放回该账号的模型行 */
+    private fun focusModelRow(accountId: String) {
+        post {
+            gridContainer.findViewWithTag<View>("model:" + accountId)?.requestFocus()
+        }
     }
 
     private fun buildAddCard(): View = LinearLayout(context).apply {
         orientation = VERTICAL
         gravity = Gravity.CENTER
-        setPadding(dp(12), dp(24), dp(12), dp(24))
-        background = android.graphics.drawable.GradientDrawable().apply {
-            setColor(color(R.color.card))
-            cornerRadius = 12 * resources.displayMetrics.density
-            setStroke(dp(1), color(R.color.divider))
-        }
+        setPadding(dp(12), dp(20), dp(12), dp(20))
+        tag = "add"
+        // 1.7.403：卡片内只留一个加号，不再带文字/圆环
+        background = resources.getDrawable(R.drawable.add_card_bg, null)
         isClickable = true
         isFocusable = true
+        isFocusableInTouchMode = true
         addView(
             TextView(context).apply {
-                text = "\uD83D\uDC64"
-                textSize = 32f
+                text = "+"
+                textSize = 34f
                 gravity = Gravity.CENTER
-            },
-        )
-        addView(
-            TextView(context).apply {
-                text = "新增账号…"
-                textSize = 12f
-                setTextColor(color(R.color.textSub))
-                gravity = Gravity.CENTER
-                setPadding(0, dp(6), 0, 0)
+                setTextColor(color(R.color.colorPrimary))
             },
         )
         setOnClickListener { showAddAccountDialog() }
@@ -239,7 +504,7 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
         return row
     }
 
-    private fun kvRowStatus(k: String, online: Boolean): View {
+    private fun kvRowStatus(k: String, online: Boolean, connecting: Boolean = false): View {
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -257,12 +522,22 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
             TextView(context).apply {
                 text = "\u25CF"
                 textSize = 11f
-                setTextColor(if (online) color(R.color.ok) else color(R.color.err))
+                setTextColor(
+                    when {
+                        online -> color(R.color.ok)
+                        connecting -> color(R.color.colorPrimary)
+                        else -> color(R.color.err)
+                    },
+                )
             },
         )
         row.addView(
             TextView(context).apply {
-                text = if (online) " 在线" else " 离线"
+                text = when {
+                    online -> " 在线"
+                    connecting -> " 连接中…"
+                    else -> " 离线"
+                }
                 textSize = 13f
                 setTextColor(color(R.color.textMain))
             },
@@ -298,7 +573,10 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
             },
         )
         items.add(
-            "设置账号（QQ 接入 + AI 配置）" to {
+            "选择模型" to { showModelChooser(acc) },
+        )
+        items.add(
+            "设置账号（QQ 接入）" to {
                 val i = android.content.Intent(act, com.astrbot.lite.ui.WizardActivity::class.java)
                 i.putExtra("account_id", acc.id)
                 act.startActivity(i)
@@ -347,6 +625,7 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
                 isFocusable = true
                 isFocusableInTouchMode = true
                 com.astrbot.lite.ui.DpadFocus.highlight(this)
+                clickOnTouch(this)
                 setOnClickListener {
                     dlg.dismiss()
                     action()
@@ -366,6 +645,7 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
             isFocusable = true
             isFocusableInTouchMode = true
             com.astrbot.lite.ui.DpadFocus.highlight(this)
+            clickOnTouch(this)
             setOnClickListener { dlg.dismiss() }
         }
         buttons.add(cancel)
@@ -377,6 +657,7 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
             ),
         )
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
             buttons.firstOrNull()?.requestFocus()
         }
         dlg.show()
@@ -435,19 +716,63 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
             .setNegativeButton("取消", null)
             .create()
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
             dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
                 com.astrbot.lite.ui.DpadFocus.highlight(this)
+                clickOnTouch(this)
             }
             dlg.getButton(AlertDialog.BUTTON_NEGATIVE)?.apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
                 com.astrbot.lite.ui.DpadFocus.highlight(this)
+                clickOnTouch(this)
             }
             etName.requestFocus()
         }
         dlg.show()
+    }
+
+    /** 对话框/列表项「第一次点只获得焦点、不触发点击」的兼容：ACTION_UP 直接 performClick */
+    private fun clickOnTouch(v: View) {
+        val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var moved = false
+        v.setOnTouchListener { view, event ->
+            when (event.action) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    moved = false
+                    false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    // 超过阈值视为滑动：返回 false 让外层 ScrollView 接管，避免按住拖动滑不动列表
+                    if (kotlin.math.abs(event.x - downX) > slop || kotlin.math.abs(event.y - downY) > slop) {
+                        moved = true
+                    }
+                    false
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    view.isPressed = false
+                    if (moved) {
+                        // 拖动：不点击，也不消费事件（让 ScrollView 正常结束这次拖动）
+                        false
+                    } else if (
+                        kotlin.math.abs(event.x - downX) <= slop &&
+                        kotlin.math.abs(event.y - downY) <= slop
+                    ) {
+                        view.performClick()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                else -> false
+            }
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

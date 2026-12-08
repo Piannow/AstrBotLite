@@ -2,26 +2,19 @@ package com.astrbot.lite.ui
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
-import android.view.ViewGroup
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import com.astrbot.lite.R
-import com.astrbot.lite.core.ChatEngine
 import com.astrbot.lite.core.Config
 import com.astrbot.lite.core.Logs
 import com.astrbot.lite.core.Persona
@@ -30,30 +23,17 @@ import com.astrbot.lite.core.QqBotClient
 import com.astrbot.lite.service.BotService
 
 /**
- * 配置向导：QQ 机器人 → AI 模型 → 人设卡
+ * 配置向导：QQ 机器人 → 人设卡（AI 模型在「模型」页管理）
  */
 class WizardActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var etAppId: EditText
     private lateinit var etSecret: EditText
     private lateinit var etApiBase: EditText
-    private lateinit var etBaseUrl: EditText
-    private lateinit var etApiKey: EditText
-    private lateinit var etModel: EditText
-    private lateinit var spProvider: Spinner
     private lateinit var spPersona: Spinner
     private lateinit var spEnv: Spinner
     private lateinit var tvQqResult: TextView
-    private lateinit var tvAiResult: TextView
-    private lateinit var tvModelsResult: TextView
 
-    /** 模型选择器（获取列表后出现，点一下即选用），运行时插到 tvModelsResult 下面，不用改布局文件 */
-    private lateinit var modelPicker: LinearLayout
-    private lateinit var modelList: ListView
-    private lateinit var modelHint: TextView
-    private var modelNames: List<String> = emptyList()
-
-    private var providerInit = false
     private var envInit = false
     private var personas: List<Persona> = emptyList()
 
@@ -63,25 +43,16 @@ class WizardActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_wizard)
+        // 向导只要被打开过（自动或手动）就记为“已完成”，之后启动不再自动弹出；
+        // 用户随时可从「设置/账号页」手动打开向导补配置
+        Config.wizardDone = true
 
         etAppId = findViewById(R.id.etAppId)
         etSecret = findViewById(R.id.etSecret)
         etApiBase = findViewById(R.id.etApiBase)
-        etBaseUrl = findViewById(R.id.etBaseUrl)
-        etApiKey = findViewById(R.id.etApiKey)
-        findViewById<Button>(R.id.btnCopyApiKey).setOnClickListener {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@setOnClickListener
-            cm.setPrimaryClip(ClipData.newPlainText("API Key", etApiKey.text.toString()))
-            Toast.makeText(this, "已复制「API Key」到剪贴板", Toast.LENGTH_SHORT).show()
-        }
-        etModel = findViewById(R.id.etModel)
-        spProvider = findViewById(R.id.spProvider)
         spPersona = findViewById(R.id.spPersona)
         spEnv = findViewById(R.id.spEnv)
         tvQqResult = findViewById(R.id.tvQqResult)
-        tvAiResult = findViewById(R.id.tvAiResult)
-        tvModelsResult = findViewById(R.id.tvModelsResult)
-        setupModelPicker()
 
         // E6：编辑模式识别——账号页「设置账号」传入 account_id
         editAccountId = intent.getStringExtra("account_id") ?: ""
@@ -100,9 +71,6 @@ class WizardActivity : Activity() {
             etApiBase.setText(editingAcc.apiBase)
             // 环境下拉：prod=0 / sandbox=1
             spEnv.setSelection(if (editingAcc.env == "sandbox") 1 else 0)
-            // AI 配置是全局的，编辑账号时仍回填全局 AI 项
-            etApiKey.setText(Config.aiApiKey)
-            etModel.setText(Config.aiModel)
             // 按钮文案改为「保存」（布局无独立标题 id，跳过标题修改）
             try {
                 findViewById<Button>(R.id.btnSave)?.text = "保存"
@@ -112,71 +80,25 @@ class WizardActivity : Activity() {
             etAppId.setText(Config.qqAppId)
             etSecret.setText(Config.qqSecret)
             etApiBase.setText(Config.qqApiBase)
-            etApiKey.setText(Config.aiApiKey)
-            etModel.setText(Config.aiModel)
         }
 
         setupEnvSpinner()
-        setupProviderSpinner()
         refreshPersonaSpinner()
 
         findViewById<Button>(R.id.btnTestQq).setOnClickListener { testQq() }
-        findViewById<Button>(R.id.btnListModels).setOnClickListener { listModels() }
-        findViewById<Button>(R.id.btnTestAi).setOnClickListener { testAi() }
         findViewById<Button>(R.id.btnNewPersona).setOnClickListener { newPersonaDialog() }
         findViewById<Button>(R.id.btnSave).setOnClickListener { saveAndStart() }
-        findViewById<Button>(R.id.btnCancel).setOnClickListener { finish() }
+        findViewById<Button>(R.id.btnCancel).setOnClickListener {
+            // 已经配过东西的话，取消后也不再自动弹向导（可随时从设置/账号页手动打开）
+            if (Config.isQqConfigured() || Config.isAiConfigured()) Config.wizardDone = true
+            finish()
+        }
 
-        // 机顶盒 DPad：全页控件加焦点高亮 + 上下键沿焦点链移动并自动滚动。
-        // （获取模型列表 / 测试AI 这些按钮此前既没有焦点高亮、也没有滚动链，遥控器上看不清焦点、也到不了底部；
-        //   下拉框的"方向键离开"由焦点链统一处理，不再单独 escapeSpinner）
+        // 机顶盒 DPad：全页控件加焦点高亮 + 上下键沿焦点链移动并自动滚动
         val sv = findViewById<android.widget.ScrollView>(R.id.wizardScroll)
         DpadFocus.apply(sv)
         DpadFocus.chainScrollView(sv)
     }
-
-    /** 在 tvModelsResult 下方插一个模型选择列表（点一下即填进模型框） */
-    private fun setupModelPicker() {
-        val parent = tvModelsResult.parent as? LinearLayout ?: return
-        modelHint = TextView(this).apply {
-            textSize = 12f
-            setTextColor(resources.getColor(R.color.textSub, null))
-            setPadding(0, dp(6), 0, dp(2))
-        }
-        modelList = ListView(this).apply {
-            setBackgroundColor(resources.getColor(R.color.card, null))
-            isFocusable = true
-            // 触摸修复（1.7.59）：本列表嵌在向导 ScrollView 内——父级会在竖向滑动时抢走手势，
-            // 若页面已无可滚余量（列表在底部）则"两边都不动"，表现为模型列表划不动。
-            // 每次按下都声明手势归列表消费（disallow intercept），列表内部自己滚；方向键链不受影响。
-            setOnTouchListener { v, _ ->
-                v.parent?.requestDisallowInterceptTouchEvent(true)
-                false
-            }
-            setOnItemClickListener { _, _, position, _ ->
-                val name = modelNames.getOrNull(position) ?: return@setOnItemClickListener
-                etModel.setText(name)
-                Toast.makeText(this@WizardActivity, "已选用模型：$name", Toast.LENGTH_SHORT).show()
-                Logs.info("[向导] 已从列表选用模型：$name")
-                showModelPicker(modelNames.joinToString("\n")) // 刷新"✓ 当前"标记
-            }
-        }
-        modelPicker = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            addView(modelHint)
-            addView(
-                modelList,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(180),
-                ),
-            )
-        }
-        parent.addView(modelPicker, parent.indexOfChild(tvModelsResult) + 1)
-    }
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     private fun setupEnvSpinner() {
         val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, arrayOf("正式环境（默认）", "沙箱环境"))
@@ -200,30 +122,6 @@ class WizardActivity : Activity() {
         envInit = true
     }
 
-    private fun setupProviderSpinner() {
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, Config.PROVIDER_NAMES)
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        spProvider.adapter = adapter
-        spProvider.setSelection(Config.aiProvider)
-        spProvider.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (!providerInit) return
-                Config.aiProvider = position
-                val base = Config.PROVIDER_BASE[position]
-                val model = Config.PROVIDER_MODEL[position]
-                if (base.isNotBlank()) etBaseUrl.setText(base)
-                if (model.isNotBlank()) etModel.setText(model)
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-        // 首次回填
-        handler.post {
-            providerInit = true
-            etBaseUrl.setText(Config.aiBaseUrl.ifEmpty { Config.PROVIDER_BASE[Config.aiProvider] })
-        }
-    }
-
     private fun refreshPersonaSpinner() {
         personas = PersonaManager.list()
         val names = personas.map { it.name }.toTypedArray()
@@ -237,7 +135,7 @@ class WizardActivity : Activity() {
     private fun currentPersona(): Persona = personas.getOrNull(spPersona.selectedItemPosition) ?: PersonaManager.active()
 
     private fun saveFields() {
-        // E6：编辑模式下不写全局 QQ 字段（只更新账号记录本身）；AI 配置始终全局
+        // E6：编辑模式下不写全局 QQ 字段（只更新账号记录本身）
         if (editAccountId.isBlank()) {
             Config.qqAppId = etAppId.text.toString().trim()
             Config.qqSecret = etSecret.text.toString().trim()
@@ -245,10 +143,38 @@ class WizardActivity : Activity() {
             if (base.isNotBlank()) Config.qqApiBase = base
             Config.qqEnv = if (spEnv.selectedItemPosition == 1) "sandbox" else "prod"
         }
-        Config.aiBaseUrl = etBaseUrl.text.toString().trim()
-        Config.aiApiKey = etApiKey.text.toString().trim()
-        Config.aiModel = etModel.text.toString().trim()
-        Config.aiProvider = spProvider.selectedItemPosition
+    }
+
+    /**
+     * 向导保存后同步创建/更新账号。
+     * 新版连接与插件作用域只认「账号列表」，只写旧版全局字段会出现“有配置但没有账号载体”。
+     * 已有激活账号则更新它，否则新建一条默认账号。
+     */
+    private fun ensureAccountFromForm() {
+        val appId = etAppId.text.toString().trim()
+        val secret = etSecret.text.toString().trim()
+        if (appId.isBlank() || secret.isBlank()) return
+        val base = etApiBase.text.toString().trim().ifBlank { Config.qqApiBase }
+        val env = if (spEnv.selectedItemPosition == 1) "sandbox" else "prod"
+        val active = com.astrbot.lite.core.AccountManager.active()
+        if (active != null) {
+            com.astrbot.lite.core.AccountManager.update(
+                id = active.id,
+                name = active.name,
+                appId = appId,
+                secret = secret,
+                apiBase = base,
+                env = env,
+            )
+        } else {
+            com.astrbot.lite.core.AccountManager.add(
+                com.astrbot.lite.core.AccountManager.AUTO_ACCOUNT_NAME,
+                appId,
+                secret,
+                base,
+                env,
+            )
+        }
     }
 
     /** E6：把当前表单的 QQ 字段写入指定账号（编辑模式） */
@@ -286,85 +212,6 @@ class WizardActivity : Activity() {
                 Logs.err("测试连接失败: ${e.message}")
             }
         }.start()
-    }
-
-    private fun testAi() {
-        saveFields()
-        tvAiResult.text = "正在测试..."
-        Thread {
-            try {
-                val r = ChatEngine.testChat("你好，请只回复四个字：连接成功")
-                handler.post {
-                    tvAiResult.setTextColor(resources.getColor(R.color.ok, null))
-                    tvAiResult.text = "✅ 模型回复：${r.take(200)}"
-                }
-                Logs.info("AI 测试成功: ${r.take(60)}")
-            } catch (e: Exception) {
-                handler.post {
-                    tvAiResult.setTextColor(resources.getColor(R.color.err, null))
-                    tvAiResult.text = "❌ ${e.message}"
-                }
-                Logs.err("AI 测试失败: ${e.message}")
-            }
-        }.start()
-    }
-
-    private fun listModels() {
-        val baseUrl = etBaseUrl.text.toString().trim()
-        val apiKey = etApiKey.text.toString().trim()
-        if (baseUrl.isBlank()) {
-            tvModelsResult.setTextColor(resources.getColor(R.color.textSub, null))
-            tvModelsResult.text = "无（未填写 API 地址）"
-            hideModelPicker()
-            return
-        }
-        if (apiKey.isBlank()) {
-            tvModelsResult.setTextColor(resources.getColor(R.color.err, null))
-            tvModelsResult.text = "❌ 未填写 API Key，无法获取模型列表"
-            hideModelPicker()
-            return
-        }
-        tvModelsResult.setTextColor(resources.getColor(R.color.textSub, null))
-        tvModelsResult.text = "正在获取..."
-        hideModelPicker()
-        Thread {
-            try {
-                val result = ChatEngine.listModels(baseUrl, apiKey)
-                handler.post {
-                    tvModelsResult.setTextColor(resources.getColor(R.color.textSub, null))
-                    tvModelsResult.text = result
-                    showModelPicker(result)
-                }
-            } catch (e: Exception) {
-                handler.post {
-                    tvModelsResult.setTextColor(resources.getColor(R.color.err, null))
-                    tvModelsResult.text = "❌ ${e.message}"
-                    hideModelPicker()
-                }
-            }
-        }.start()
-    }
-
-    /** 把「获取模型列表」的结果渲染成可点的列表，点一下就填进模型框（比手打省事、也不会打错） */
-    private fun showModelPicker(result: String) {
-        modelNames = result.split("\n").map { it.trim() }
-            .filter { it.isNotBlank() && !it.startsWith("无") && !it.startsWith("获取失败") }
-        if (modelNames.isEmpty()) {
-            hideModelPicker()
-            return
-        }
-        val cur = etModel.text.toString().trim()
-        modelList.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_list_item_1,
-            modelNames.map { if (it == cur) "$it　✓ 当前" else it },
-        )
-        modelHint.text = "点一个模型即可选用（共 ${modelNames.size} 个）"
-        modelPicker.visibility = View.VISIBLE
-    }
-
-    private fun hideModelPicker() {
-        if (::modelPicker.isInitialized) modelPicker.visibility = View.GONE
     }
 
     private fun newPersonaDialog() {
@@ -412,13 +259,13 @@ class WizardActivity : Activity() {
                 Toast.makeText(this, "已创建并启用“$n”", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showFitted(this, fitHeight = true)
     }
 
     private fun saveAndStart() {
         if (editAccountId.isNotBlank()) {
             // E6：编辑模式——只更新该账号，不启动服务/不跳主页
-            saveFields() // 仍保存 AI 配置（全局）
+            saveFields()
             val ok = saveToAccount(editAccountId)
             if (ok) {
                 Toast.makeText(this, "账号已更新", Toast.LENGTH_SHORT).show()
@@ -430,9 +277,11 @@ class WizardActivity : Activity() {
             return
         }
         saveFields()
+        ensureAccountFromForm()
         currentPersona().let { PersonaManager.setActive(it.id) }
         Config.initialized = true
         Config.botEnabled = true
+        Config.wizardDone = true
         BotService.start(this)
         startActivity(Intent(this, MainActivity::class.java))
         finish()

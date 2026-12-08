@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 插件页签：四宫格模块 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M5.4,5.4 h5.2 v5.2 h-5.2 z M13.4,5.4 h5.2 v5.2 h-5.2 z M5.4,13.4 h5.2 v5.2 h-5.2 z M13.4,13.4 h5.2 v5.2 h-5.2 z"
+        android:strokeColor="#6E7787"
+        android:strokeWidth="1.8"
+        android:fillColor="#00000000" />
+</vector>

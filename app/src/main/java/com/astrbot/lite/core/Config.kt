@@ -186,7 +186,14 @@ object Config {
         get() = sp.getBoolean("thought_enabled", false)
         set(v) = sp.edit().putBoolean("thought_enabled", v).apply()
 
-    fun isQqConfigured(): Boolean = qqAppId.isNotBlank() && qqSecret.isNotBlank()
+    /** 是否已配置 QQ 接入：旧版全局字段、或账号列表已有记录（不要求 secret 完整，账号页可继续补） */
+    fun isQqConfigured(): Boolean = (qqAppId.isNotBlank() && qqSecret.isNotBlank()) || AccountManager.loadAll().isNotEmpty()
+
+    /** 是否已走过引导页：走过之后启动不再自动弹出（配置仍可在「账号」「设置」「AI 池」里随时改） */
+    var wizardDone: Boolean
+        get() = sp.getBoolean("wizard_done", false)
+        set(v) = sp.edit().putBoolean("wizard_done", v).apply()
+
     fun isAiConfigured(): Boolean = aiApiKey.isNotBlank() && aiBaseUrl.isNotBlank() && aiModel.isNotBlank()
 
     fun clearAll() {

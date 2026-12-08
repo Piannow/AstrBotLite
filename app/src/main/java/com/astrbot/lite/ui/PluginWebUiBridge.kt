@@ -14,7 +14,10 @@ object PluginWebUiBridge {
 
     const val JS = """(function(){
   if (window.AstrBotPluginView) return;
-  var ctx = {pluginName:"", displayName:"插件视图", pageName:"", pageTitle:"插件视图", locale:"zh-CN", i18n:{}, isDark:false};
+  var ctx = {pluginName:"", displayName:"插件视图", pageName:"", pageTitle:"插件视图", locale:"zh-CN", i18n:{}, isDark:false, target:"plugin_page", version:"", themeColors:{}, health:{status:"ok"}};
+  // 1.7.322：宿主在桥脚本前注入 window.__ASTRBOT_INITIAL_CTX（插件名/版本/i18n/主题），
+  // 页面首屏 await bridge.ready() 就能拿到真实上下文，而不是空默认值。
+  try { if (window.__ASTRBOT_INITIAL_CTX) { for (var _ck in window.__ASTRBOT_INITIAL_CTX) { if (Object.prototype.hasOwnProperty.call(window.__ASTRBOT_INITIAL_CTX, _ck)) ctx[_ck] = window.__ASTRBOT_INITIAL_CTX[_ck]; } } } catch (e) {}
   var PID = (location.pathname.split("/")[1] || "");
   function toB64(buf){
     var bytes = new Uint8Array(buf), bin = "", chunk = 0x8000;
@@ -31,7 +34,9 @@ object PluginWebUiBridge {
     var p = res.payload;
     if (p && typeof p === "object") {
       if (p.status === "error") { throw new Error(p.message || "插件接口错误"); }
-      if (p.status === "ok" && ("data" in p)) { return p.data; }
+      // 1.7.322 官方规则：非错误响应只要 data 非 null 就解包，不要求 status=ok。
+      // 旧版要求 status==="ok"，插件直接 return json_response({data:...}) 时页面拿到整包对象。
+      if (Object.prototype.hasOwnProperty.call(p, "data") && p.data !== null) { return p.data; }
     }
     return p;
   }
@@ -98,18 +103,173 @@ object PluginWebUiBridge {
       return viaJsBridge(method, endpoint, params, bodyText);
     });
   }
+  // ---- 上下文监听 / i18n 点路径翻译（官方 bridge 语义）----
+  var contextHandlers = [];
+  function notifyCtx(){
+    for (var i = 0; i < contextHandlers.length; i++) {
+      try { contextHandlers[i](ctx); } catch (e) { try { console.error("context handler failed", e); } catch (_) {} }
+    }
+  }
+  function ctxGetByPath(src, key){
+    if (!src || typeof src !== "object" || !key) return undefined;
+    var parts = String(key).split("."), cur = src;
+    for (var i = 0; i < parts.length; i++) {
+      if (!cur || typeof cur !== "object" || !(parts[i] in cur)) return undefined;
+      cur = cur[parts[i]];
+    }
+    return cur;
+  }
+  function ctxTranslate(key, fallback){
+    var locales = [ctx.locale, "zh-CN", "en-US"];
+    for (var i = 0; i < locales.length; i++) {
+      var loc = locales[i]; if (!loc) continue;
+      var v = ctxGetByPath((ctx.i18n || {})[loc], key);
+      if (v !== undefined && v !== null) return typeof v === "string" ? v : String(v);
+    }
+    return fallback || "";
+  }
+  function makeUrl(endpoint, params){
+    var url = apiBase() + String(endpoint || "").replace(/^\/+/, "");
+    if (params) {
+      var qs = [];
+      for (var k in params) {
+        if (Object.prototype.hasOwnProperty.call(params, k)) {
+          var v = params[k];
+          if (v !== undefined && v !== null) qs.push(encodeURIComponent(k) + "=" + encodeURIComponent(v));
+        }
+      }
+      if (qs.length) url += (url.indexOf("?") >= 0 ? "&" : "?") + qs.join("&");
+    }
+    return url;
+  }
+  function nativeCall(cmd, payload){
+    return new Promise(function(resolve, reject){
+      if (!window.webview || typeof window.webview.post !== "function") {
+        reject(new Error("JS桥未注入（window.webview 缺失）"));
+        return;
+      }
+      // callId 必须是数字：NativeBridge 用 optLong 解析，字符串 id 会被当成 -1（savefile 参数不全）
+      var id = ++seq;
+      pending[id] = { resolve: resolve, reject: reject };
+      var obj = payload || {};
+      obj.callId = id;
+      try { window.webview.post(cmd, JSON.stringify(obj)); }
+      catch (e) { delete pending[id]; reject(e); return; }
+      setTimeout(function(){ if (pending[id]) { delete pending[id]; reject(new Error("本地桥超时（20 秒）")); } }, 20000);
+    });
+  }
+  // ---- SSE（官方 subscribeSSE 语义：fetch 流式读取 + 取消）----
+  var sseSeq = 0;
+  var sseMap = {};
+  function sseDispatch(id, handlers, raw, eventType, lastEventId){
+    var parsed = raw;
+    try { parsed = JSON.parse(raw); } catch (e) {}
+    try {
+      if (handlers && typeof handlers.onMessage === "function") {
+        handlers.onMessage({ raw: raw, parsed: parsed, eventType: eventType || "message", lastEventId: lastEventId || "" });
+      }
+    } catch (e) {}
+  }
+  function sseHandleBlock(block, st, id, handlers){
+    var lines = String(block || "").split(/\r?\n/);
+    var data = [], ev = "", eid = st.lastId || "";
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      if (!line || line.charAt(0) === ":") continue;
+      var p = line.indexOf(":");
+      var field = p < 0 ? line : line.slice(0, p);
+      var val = p < 0 ? "" : line.slice(p + 1);
+      if (val.charAt(0) === " ") val = val.slice(1);
+      if (field === "event") ev = val;
+      else if (field === "data") data.push(val);
+      else if (field === "id") eid = val;
+    }
+    if (eid) st.lastId = eid;
+    if (data.length) sseDispatch(id, handlers, data.join("\n"), ev || "message", eid);
+  }
+  function subscribeSse(endpoint, handlers, params){
+    handlers = handlers || {};
+    var id = "sse_" + (++sseSeq);
+    var ctrl = null;
+    try { ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null; } catch (e) { ctrl = null; }
+    var closed = false, settled = false;
+    sseMap[id] = { abort: function(){ closed = true; try { if (ctrl) ctrl.abort(); } catch (e) {} } };
+    return new Promise(function(resolve, reject){
+      fetch(makeUrl(endpoint, params), {
+        method: "GET",
+        headers: { "Accept": "text/event-stream", "Cache-Control": "no-cache" },
+        signal: ctrl ? ctrl.signal : undefined
+      }).then(function(resp){
+        if (!resp.ok) throw new Error("SSE HTTP " + resp.status);
+        settled = true;
+        try { if (handlers.onOpen) handlers.onOpen(); } catch (e) {}
+        resolve(id);
+        if (!resp.body || typeof resp.body.getReader !== "function") {
+          // 老内核无流式 body：降级 EventSource（同源 GET，无需鉴权头）
+          try {
+            var es = new EventSource(makeUrl(endpoint, params));
+            sseMap[id] = { abort: function(){ closed = true; try { es.close(); } catch (e) {} } };
+            es.onmessage = function(ev){ sseDispatch(id, handlers, ev.data, "message", ev.lastEventId); };
+            es.onerror = function(){ if (!closed) { try { es.close(); } catch (e) {} delete sseMap[id]; if (handlers.onError) handlers.onError(); } };
+          } catch (e) {
+            if (handlers.onError) handlers.onError();
+          }
+          return;
+        }
+        var reader = resp.body.getReader();
+        var dec = (typeof TextDecoder !== "undefined") ? new TextDecoder("utf-8") : null;
+        var st = { buf: "", lastId: "" };
+        function pump(){
+          return reader.read().then(function(r){
+            if (r.done) {
+              if (!closed) {
+                delete sseMap[id];
+                try { if (handlers.onClose) handlers.onClose(); } catch (e) {}
+              }
+              return;
+            }
+            var txt = dec ? dec.decode(r.value, {stream: true}) : String.fromCharCode.apply(null, r.value);
+            st.buf += txt;
+            var idx;
+            while ((idx = st.buf.indexOf("\n\n")) >= 0) {
+              var block = st.buf.slice(0, idx);
+              st.buf = st.buf.slice(idx + 2);
+              sseHandleBlock(block, st, id, handlers);
+            }
+            return pump();
+          });
+        }
+        return pump();
+      }).catch(function(e){
+        if (!settled) { delete sseMap[id]; try { reject(e); } catch (_) {} }
+        else if (!closed) {
+          delete sseMap[id];
+          try { if (handlers.onError) handlers.onError(); } catch (_) {}
+        }
+      });
+    });
+  }
   var bridge = {
     ready: function(){ return Promise.resolve(ctx); },
     getContext: function(){ return ctx; },
     getLocale: function(){ return ctx.locale || "zh-CN"; },
     getI18n: function(){ return ctx.i18n || {}; },
-    t: function(k, f){ return f || k; },
+    t: function(k, f){ return ctxTranslate(k, f); },
     onContext: function(handler){
-      if (typeof handler === "function") { try { handler(ctx); } catch (e) {} }
-      return function(){};
+      if (typeof handler !== "function") return function(){};
+      contextHandlers.push(handler);
+      try { handler(ctx); } catch (e) {}
+      return function(){
+        var i = contextHandlers.indexOf(handler);
+        if (i >= 0) contextHandlers.splice(i, 1);
+      };
     },
     __setInitialContext: function(c){
-      if (c && typeof c === "object") { for (var k in c) { if (Object.prototype.hasOwnProperty.call(c, k)) ctx[k] = c[k]; } }
+      if (c && typeof c === "object") {
+        for (var k in c) { if (Object.prototype.hasOwnProperty.call(c, k)) ctx[k] = c[k]; }
+        try { if (typeof ctx.isDark === "boolean") document.documentElement.setAttribute("data-theme", ctx.isDark ? "dark" : "light"); } catch (e) {}
+        notifyCtx();
+      }
     },
     apiGet: function(endpoint, params){ return request("GET", endpoint, params, null); },
     apiPost: function(endpoint, body){
@@ -130,10 +290,80 @@ object PluginWebUiBridge {
     upload: function(endpoint, file){
       return uploadAs(file, endpoint, {});
     },
-    download: function(){ return Promise.reject(new Error("本地版暂不支持文件下载（bridge.download）")); },
-    subscribeSSE: function(){ return Promise.reject(new Error("本地版暂不支持 SSE（bridge.subscribeSSE）")); },
-    unsubscribeSSE: function(){ return Promise.resolve("ok"); }
+    download: function(endpoint, params, filename){
+      // 先取原始响应（不是 JSON 桥协议），再交给 Kotlin 保存到下载目录
+      return fetch(makeUrl(endpoint, params)).then(function(resp){
+        if (!resp.ok) throw new Error("下载失败 HTTP " + resp.status);
+        var ct = (resp.headers.get("Content-Type") || "").toLowerCase();
+        if (ct.indexOf("application/json") >= 0) {
+          return resp.text().then(function(txt){
+            var j = null;
+            try { j = JSON.parse(txt); } catch (e) {}
+            throw new Error((j && (j.message || j.error)) || "接口返回了错误，不是文件");
+          });
+        }
+        return resp.arrayBuffer().then(function(buf){
+          var name = filename || "download.bin";
+          if (!filename) {
+            var cd = resp.headers.get("Content-Disposition") || "";
+            var m = /filename\\*?=(?:UTF-8''|")?([^";]+)/i.exec(cd);
+            if (m && m[1]) { try { name = decodeURIComponent(m[1].replace(/"/g, "")); } catch (e) { name = m[1]; } }
+          }
+          return nativeCall("savefile", { filename: name, data_b64: toB64(buf) }).then(function(){
+            return { filename: name };
+          });
+        });
+      });
+    },
+    subscribeSSE: function(endpoint, handlers, params){ return subscribeSse(endpoint, handlers, params); },
+    unsubscribeSSE: function(subscriptionId){
+      var e = sseMap[subscriptionId];
+      if (e && e.abort) { try { e.abort(); } catch (x) {} }
+      delete sseMap[subscriptionId];
+      return Promise.resolve({ subscriptionId: subscriptionId });
+    },
+    confirm: function(options){
+      var o = (typeof options === "string") ? { message: options } : (options || {});
+      var msg = (o.title ? String(o.title) + "\\n" : "") + String(o.message || o.text || "");
+      try { return Promise.resolve(window.confirm(msg)); } catch (e) { return Promise.resolve(false); }
+    },
+    isAvailable: function(){ return true; },
+    apiRequest: function(endpoint, opts){
+      opts = opts || {};
+      var m = String(opts.method || "GET").toUpperCase();
+      if (m === "GET") return request("GET", endpoint, opts.params || opts.data || null, null);
+      return request(m, endpoint, opts.params || null, JSON.stringify(opts.data === undefined ? {} : opts.data));
+    },
+    requestResize: function(){ return Promise.resolve(); },
+    registerView: function(){ return function(){}; },
+    registerDraftHandler: function(){ return function(){}; },
+    health: { status: "ok" },
+    view: {
+      subscribe: function(){
+        var err = new Error("No chat view snapshot is available.");
+        err.code = "UNSUPPORTED_CAPABILITY";
+        throw err;
+      },
+      action: function(){
+        var err = new Error("View actions require a ChatUI view.");
+        err.code = "UNSUPPORTED_CAPABILITY";
+        return Promise.reject(err);
+      }
+    },
+    chat: {
+      fill: function(){ var e = new Error("Chat control is unavailable."); e.code = "UNSUPPORTED_CAPABILITY"; return Promise.reject(e); },
+      send: function(){ var e = new Error("Chat control is unavailable."); e.code = "UNSUPPORTED_CAPABILITY"; return Promise.reject(e); }
+    }
   };
+  // 官方别名：get/post/delete/put（部分插件用 bridge.get(...)）
+  bridge["delete"] = function(endpoint, params){ return request("DELETE", endpoint, params, null); };
+  bridge["put"] = function(endpoint, body){ return request("PUT", endpoint, null, JSON.stringify(body === undefined ? {} : body)); };
+  bridge.get = function(endpoint, params){ return bridge.apiGet(endpoint, params); };
+  bridge.post = function(endpoint, body){ return bridge.apiPost(endpoint, body); };
+  bridge.onContextChange = bridge.onContext;
+  try {
+    Object.defineProperty(bridge, "context", { get: function(){ return ctx; } });
+  } catch (e) { bridge.context = ctx; }
   // 文件 → ArrayBuffer：File.arrayBuffer 是 Chrome 76+，设备 WebView 70 用 FileReader 兜底
   function fileToBuf(file){
     if (file && typeof file.arrayBuffer === "function") return file.arrayBuffer();
@@ -320,9 +550,19 @@ object PluginWebUiBridge {
     }
     console.log("[mod-loader] 转译执行完成 " + order.length + " 模块，耗时 " + (Date.now() - (t0 || Date.now())) + "ms（ES新语法已降级）");
   }
+  // 1.7.305：WebView 内核版本探测——Chromium 90+ 原生支持 ?. / ?? / replaceAll / globalThis。
+  // 旧版无条件用 Babel 转译 397KB 图标库，导致页面首屏卡住数十秒（陪伴小屋一直转圈）。
+  var CHROME_MAJOR = (function(){
+    var m = (navigator.userAgent || "").match(/Chrome\/(\d+)/);
+    return m ? parseInt(m[1], 10) : 0;
+  })();
   function hasNewSyntax(code){
     // 老 WebView(70) 必崩的现代语法特征（宁多勿漏；漏检=回退原生也崩，不比现状差）
     return /\?\?|\?\.|\.replaceAll\s*\(|Promise\.allSettled|Object\.fromEntries|[^.\w]globalThis/.test(code);
+  }
+  function needsTranspile(code){
+    // 现代内核直接原生执行，省掉 Babel（首屏速度关键）
+    return CHROME_MAJOR < 90 && hasNewSyntax(code);
   }
   function runAsScript(code, entry){
     // blob script 执行（最接近原生 <script src> 语义：独立作用域、全局 var 可见）
@@ -338,16 +578,48 @@ object PluginWebUiBridge {
     });
   }
   function processOne(tag){
+    if (!tag) return Promise.resolve();
+    // 1.7.313：同一标签只执行一次。boot() 与 MutationObserver 会同时命中
+    // 解析期插入的脚本（观察器先收到节点，DOMContentLoaded 后 boot 又扫一遍），
+    // 旧版会让性能门控脚本执行两次 → 整个 77 脚本模板被激活两遍 →
+    // app.js/room-editor.js 顶层 const 重复声明、3D 引擎初始化两套，
+    // 直接把 WSA 的 32 位渲染进程撑崩（SIGTRAP）。
+    if (tag.__modDone) return Promise.resolve();
+    tag.__modDone = true;
     var entry = tag.src;
     if (!entry) return Promise.resolve();
     var t0 = Date.now();
     if (tag.hasAttribute("data-mod")) {
-      // module：依赖图 + CJS 转译 + 拓扑执行（原有链路）
+      // 1.7.305：现代内核直接用原生 ES module（浏览器自己解析依赖图），不再走 Babel
+      if (CHROME_MAJOR >= 90) {
+        return new Promise(function(res, rej){
+          var s = document.createElement("script");
+          s.type = "module";
+          s.src = entry;
+          s.onload = function(){ console.log("[mod-loader] module 原生执行 " + entry.split("/").pop()); res(); };
+          s.onerror = function(){ rej(new Error("module 原生加载失败: " + entry)); };
+          document.head.appendChild(s);
+        });
+      }
+      // module：依赖图 + CJS 转译 + 拓扑执行（旧内核链路）
       return loadGraph(entry).then(function(files){
         var n = Object.keys(files).length, bytes = 0;
         Object.keys(files).forEach(function(u){ bytes += files[u].length; });
         console.log("[mod-loader] 依赖图就绪: " + n + " 文件 " + bytes + " 字节，准备转译…");
         return loadBabel().then(function(){ transpileExec(files, entry, t0); });
+      });
+    }
+    // 1.7.311：现代内核的 classic 外部脚本直接原生 <script src> 执行。
+    // 旧链路 fetch→text→Blob→blob script 会在 32 位渲染进程里产生 2~3 份代码副本，
+    // WSA(x86) 加载完整 3D 页面时触发 V8 OOM（SIGTRAP）。原生加载由浏览器流式解析，内存最省。
+    if (CHROME_MAJOR >= 90) {
+      return new Promise(function(res, rej){
+        var s = document.createElement("script");
+        s.src = entry;
+        s.async = false;
+        s.onload = function(){ console.log("[mod-loader] classic 原生执行 " + entry.split("/").pop()); res(); };
+        s.onerror = function(){ rej(new Error("classic 原生加载失败: " + entry)); };
+        (document.head || document.documentElement).appendChild(s);
       });
     }
     // classic（1.7.108 新增）：单文件 fetch → 语法检测 → 按需转译 → blob 顺序执行
@@ -361,11 +633,11 @@ object PluginWebUiBridge {
         console.log("[mod-loader] 命中转译缓存 " + entry.split("/").pop() + "（源 " + code.length + "B）→ 直接执行");
         return runAsScript(hit, entry);
       }
-      if (!hasNewSyntax(code)) {
-        console.log("[mod-loader] classic 原样执行 " + entry.split("/").pop() + "（" + code.length + "B）");
+      if (!needsTranspile(code)) {
+        console.log("[mod-loader] classic 原样执行 " + entry.split("/").pop() + "（" + code.length + "B，Chrome " + CHROME_MAJOR + "）");
         return runAsScript(code, entry);
       }
-      console.log("[mod-loader] classic 检出新语法，转译 " + entry.split("/").pop() + "（" + code.length + "B）…");
+      console.log("[mod-loader] classic 检出新语法，转译 " + entry.split("/").pop() + "（" + code.length + "B，Chrome " + CHROME_MAJOR + "）…");
       return loadBabel().then(function(){
         var out = Babel.transform(code, {
           presets: [["env", { modules: false, targets: { chrome: "55" } }]],
@@ -394,6 +666,38 @@ object PluginWebUiBridge {
     }
     seq.then(function(){ console.log("[mod-loader] 全部脚本处理完毕"); });
   }
+  // 1.7.303：插件常把重脚本放进 <template>（性能门控通过后再 clone 到 DOM），
+  // querySelectorAll 不会进入 template 内容 → 这些脚本永远不会执行（页面一直转圈）。
+  // 这里监听动态插入的 text/plain 脚本，按插入顺序接管执行。
+  function watchDynamicScripts(){
+    var queue = Promise.resolve();
+    function enqueue(tag){
+      if (!tag || tag.__modQueued || tag.__modDone) return;
+      tag.__modQueued = true;
+      queue = queue.then(function(){ return processOne(tag); })["catch"](function(e){
+        console.error("[mod-loader] 动态脚本失败 " + String(tag.src || "").split("/").pop() + ": " + e.message);
+      });
+    }
+    function pick(node){
+      if (!node || node.nodeType !== 1) return;
+      if (node.matches && node.matches('script[type="text/plain"][data-mod], script[type="text/plain"][data-lazy]')) {
+        enqueue(node);
+      }
+      if (node.querySelectorAll) {
+        var inner = node.querySelectorAll('script[type="text/plain"][data-mod], script[type="text/plain"][data-lazy]');
+        for (var i = 0; i < inner.length; i++) enqueue(inner[i]);
+      }
+    }
+    try {
+      new MutationObserver(function(muts){
+        for (var i = 0; i < muts.length; i++) {
+          var added = muts[i].addedNodes;
+          for (var j = 0; j < added.length; j++) pick(added[j]);
+        }
+      }).observe(document.documentElement, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+  watchDynamicScripts();
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();
 })();"""
@@ -406,7 +710,7 @@ object PluginWebUiBridge {
      *    触摸结束后合成一次负坐标 mousemove，把 hover 从被点元素迁走；
      * ③ module 标签降级 ④ 转译 loader ⑤ bridge 桩（head 前置）。
      */
-    fun inject(html: String): String {
+    fun inject(html: String, initialCtxJson: String? = null): String {
         // ① type=module → data-mod（依赖图转译链路）
         var processed = html.replace(
             Regex("""type\s*=\s*["']module["']""", RegexOption.IGNORE_CASE),
@@ -419,20 +723,38 @@ object PluginWebUiBridge {
         ) { m ->
             m.value.replaceFirst("<script", """<script type="text/plain" data-lazy="1"""")
         }
-        // ③ viewport 统一改写（1.7.111 "必须适配屏幕不可超出"）：
-        //    无论原 content 是什么（device-width/initial-scale 等），一律改写为
-        //    `width=1280, initial-scale=1` 桌面布局基准——配合 useWideViewPort+loadWithOverviewMode，
-        //    WebView 按 1280 宽渲染后整体缩放至屏宽，横竖屏均完整可见、不横向溢出。
+        // ③ viewport 按屏幕宽度适配（1.7.386）：
+        //    电视/平板宽屏：保持 1280 桌面基准，配合 WebView 缩放完整可见；
+        //    手机（含竖屏与窄横屏 <600dp）：改 device-width，让页面按手机宽度重排，
+        //    而不是把 1280 的 PC 布局整体缩小到中间、两边大片空白、文字不可读。
+        val narrow = try {
+            val ctx = com.astrbot.lite.core.Storage.appContext
+            ctx != null && ScreenUtil.isNarrow(ctx)
+        } catch (_: Throwable) {
+            false
+        }
+        val viewport = if (narrow) "width=device-width, initial-scale=1" else "width=1280, initial-scale=1"
         processed = processed.replace(
             Regex("""(<meta[^>]*name=["']viewport["'][^>]*content=["'])[^"']*""", RegexOption.IGNORE_CASE),
-            "$1width=1280, initial-scale=1",
+            "$1$viewport",
         )
+        // 没有 viewport meta 的页面补一个，否则手机 WebView 默认按桌面 980px 渲染
+        if (!Regex("""<meta[^>]*name=["']viewport["']""", RegexOption.IGNORE_CASE).containsMatchIn(processed)) {
+            processed = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE).replaceFirst(
+                processed,
+                "<head><meta name=\"viewport\" content=\"$viewport\">",
+            )
+        }
         val noModule = processed
         val style = "<style>*:focus{outline:none!important;-webkit-tap-highlight-color:transparent;}" +
             "button:focus,a:focus,[tabindex]:focus{outline:none!important;}" +
             // TV/DPad 焦点样式（1.7.111 焦点方案）：仅遥控器导航时由 JS 加 __dpad_focus 类——
             // 触摸设备永不出现（保持之前的触摸零残留），遥控器有醒目橙色焦点框
-            ".__dpad_focus{outline:3px solid #FF9800 !important;outline-offset:1px;position:relative;z-index:9999;}</style>"
+            ".__dpad_focus{outline:3px solid #FF9800 !important;outline-offset:1px;position:relative;z-index:9999;}" +
+            // 手机窄屏：即使插件 CSS 写死了固定像素宽度，也强制图片/表格不撑破视口
+            "@media (max-width:600px){html,body{max-width:100%!important;overflow-x:hidden!important;}" +
+            "img,video{max-width:100%!important;height:auto!important;}" +
+            "table{max-width:100%!important;display:block;overflow-x:auto!important;}}</style>"
         val dpadNav = """<script>(function(){
   // DPad/遥控器网页导航（1.7.111 焦点方案）：首个遥控器按键后进入焦点模式——
   // 方向键在可交互元素间移动橙色焦点、确认键触发点击；触摸操作始终不显示焦点环。
@@ -480,7 +802,7 @@ object PluginWebUiBridge {
       if (cur) { ev.preventDefault(); try { cur.click(); } catch(e) {} }
     }
   }, true);
-})();"""
+})();</script>"""
         val touchFix = """<script>(function(){
   // 触摸设备 sticky :hover 根治：touchend 后把 hover 迁到 body，被点元素的"鼠标停留样式"立即失效
   if (!("ontouchstart" in window)) return;
@@ -512,7 +834,14 @@ object PluginWebUiBridge {
       console.warn = _throttle(_warn, 'WARN');
       console.error = _throttle(_err, 'ERROR');
     })();</script>"""
-        val tag = style + touchFix + dpadNav + consoleThrottleJS +
+        // 1.7.322：初始上下文必须在 bridge 脚本之前注入（页面首屏 await ready 就能拿到）
+        val ctxScript = if (initialCtxJson.isNullOrBlank()) {
+            ""
+        } else {
+            // 防止 i18n 文案里出现 </script> 提前闭合
+            "<script>window.__ASTRBOT_INITIAL_CTX=" + initialCtxJson.replace("</", "<\\/") + ";</script>"
+        }
+        val tag = ctxScript + style + touchFix + dpadNav + consoleThrottleJS +
             "<script>" + MOD_LOADER_JS + "</script><script>" + JS + "</script>"
         val head = Regex("<head[^>]*>", RegexOption.IGNORE_CASE)
         return if (head.containsMatchIn(noModule)) {

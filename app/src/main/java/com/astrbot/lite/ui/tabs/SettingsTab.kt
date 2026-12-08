@@ -6,10 +6,16 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -34,6 +40,7 @@ import com.astrbot.lite.ui.DpadFocus
 import com.astrbot.lite.ui.InitActivity
 import com.astrbot.lite.ui.KnowledgeActivity
 import com.astrbot.lite.ui.LogViewActivity
+import com.astrbot.lite.ui.ScreenUtil
 import com.astrbot.lite.ui.TestConsoleActivity
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -63,6 +70,11 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
     private var listSectionWrapper: LinearLayout? = null
     private var listMode: String = "white"
 
+    // 横竖屏原地重排：主体两栏 + 工具按钮列 + 日志高度
+    private var mainRow: LinearLayout? = null
+    private var toolCol: LinearLayout? = null
+    private var logScroll: ScrollView? = null
+
     private val lpWrap = LinearLayout.LayoutParams(
         ViewGroup.LayoutParams.MATCH_PARENT,
         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -83,6 +95,14 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
 
     companion object {
         const val REQ_IMPORT_CONFIG = 7001
+
+        // 工具按钮自绘图案类型（1.7.399）
+        const val ICON_BOOK = 0
+        const val ICON_FLASK = 1
+        const val ICON_CHIP = 2
+        const val ICON_PEOPLE = 3
+        const val ICON_UPLOAD = 4
+        const val ICON_DOWNLOAD = 5
 
         fun handleImportConfigResult(ctx: Context, result: Int, data: Intent?) {
             if (result != Activity.RESULT_OK) return
@@ -139,17 +159,17 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         )
         topBar.addView(
             TextView(context).apply {
-                text = "v${BuildConfig.VERSION_NAME}"
+                text = "v${BuildConfig.VERSION_NAME} · 1.3.0"
                 textSize = 12f
                 setTextColor(color(R.color.colorPrimary))
             },
         )
 
-        // 主体：左侧滚动设置项 + 右侧竖排工具按钮
+        // 主体：左侧滚动设置项 + 右侧竖排工具按钮（窄屏改为上下）
         val mainRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
             setPadding(0, dp(12), 0, 0)
         }
+        this.mainRow = mainRow
         addView(
             mainRow,
             LinearLayout.LayoutParams(
@@ -178,25 +198,22 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
 
         val toolCol = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(dp(8), 0, 0, 0)
         }
+        this.toolCol = toolCol
         mainRow.addView(
             toolCol,
-            LinearLayout.LayoutParams(
-                dp(96),
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ),
+            LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT),
         )
-        addToolBtn(toolCol, "知识库") {
+        addToolBtn(toolCol, "知识库", ICON_BOOK) {
             act.startActivity(Intent(act, KnowledgeActivity::class.java))
         }
-        addToolBtn(toolCol, "测试") {
+        addToolBtn(toolCol, "测试", ICON_FLASK) {
             act.startActivity(Intent(act, TestConsoleActivity::class.java))
         }
-        addToolBtn(toolCol, "知识库模型") { showEmbeddingConfigDialog() }
-        addToolBtn(toolCol, "名单管理") { toggleListSection() }
-        addToolBtn(toolCol, "导出配置") { shareConfig() }
-        addToolBtn(toolCol, "导入配置") { importConfig() }
+        addToolBtn(toolCol, "知识库模型", ICON_CHIP) { showEmbeddingConfigDialog() }
+        addToolBtn(toolCol, "名单管理", ICON_PEOPLE) { toggleListSection() }
+        addToolBtn(toolCol, "导出配置", ICON_UPLOAD) { shareConfig() }
+        addToolBtn(toolCol, "导入配置", ICON_DOWNLOAD) { importConfig() }
 
         // 功能开关
         col.addView(section("功能开关"))
@@ -204,7 +221,7 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
             TextView(context).apply {
                 text = "AI 池常驻启用（无需开关）：特性分配后与插件配置页双向同步"
                 textSize = 11f
-                setTextColor(0xFF7B1FA2.toInt())
+                setTextColor(color(R.color.textSub))
                 setPadding(0, dp(2), 0, dp(6))
             },
         )
@@ -332,8 +349,9 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         }
         val logScroll = ScrollView(context).apply {
             addView(tvLog)
-            minimumHeight = dp(180)
+            minimumHeight = dp(120)
         }
+        this.logScroll = logScroll
         col.addView(
             logScroll,
             LinearLayout.LayoutParams(
@@ -423,7 +441,7 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         col.addView(section("关于"))
         col.addView(
             TextView(context).apply {
-                text = "AstrBot Lite v${BuildConfig.VERSION_NAME}\n" +
+                text = "AstrBot Lite v${BuildConfig.VERSION_NAME}（正式版 1.3.0）\n" +
                     "· 接入 QQ 官方机器人（q.qq.com 开放平台）\n" +
                     "· 兼容 OpenAI / DeepSeek / 智谱 / 火山方舟 等 API\n" +
                     "· AI池 / 知识库 / 内心思考 / 好感度系统\n" +
@@ -448,21 +466,48 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         DpadFocus.chainScrollView(scroll)
     }
 
-    private fun addToolBtn(toolCol: LinearLayout, label: String, onclick: () -> Unit) {
-        toolCol.addView(
-            Button(context).apply {
+    private fun addToolBtn(toolCol: LinearLayout, label: String, icon: Int, onclick: () -> Unit) {
+        // 1.7.399：正方形按钮（76×76dp，直角），上半自绘功能图案、下半文字。
+        // 图案为 Canvas 线稿绘制（非 emoji），实色描边清晰可见；焦点高亮保持直角。
+        val side = dp(76)
+        val box = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER
+            isFocusable = true
+            isFocusableInTouchMode = true
+            isClickable = true
+            stateListAnimator = null
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 0f
+                setColor(color(R.color.card))
+                setStroke(dp(1), color(R.color.cardStroke))
+            }
+            DpadFocus.highlightGroup(this, cornerDp = 0f)
+            setOnClickListener { onclick() }
+        }
+        box.addView(
+            ToolIconView(context, icon),
+            LinearLayout.LayoutParams(dp(30), dp(30)),
+        )
+        box.addView(
+            TextView(context).apply {
                 text = label
-                textSize = 12f
-                isFocusable = true
-                isFocusableInTouchMode = true
-                stateListAnimator = null
-                DpadFocus.highlight(this)
-                setOnClickListener { onclick() }
+                textSize = 10f
+                maxLines = 1
+                setTextColor(0xFF3A4150.toInt())
             },
             LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-            ).apply { bottomMargin = dp(6) },
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(4) },
+        )
+        toolCol.addView(
+            box,
+            LinearLayout.LayoutParams(side, side).apply {
+                bottomMargin = dp(6)
+                gravity = Gravity.CENTER_HORIZONTAL
+            },
         )
     }
 
@@ -538,6 +583,7 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
             .setNeutralButton("测试", null)
             .create()
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
             dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
@@ -630,6 +676,66 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         DpadFocus.syncBase(btnBlack)
     }
 
+    /** 横竖屏切换后原地重排两栏方向与日志高度，保留开关/名单等输入状态 */
+    fun relayout() {
+        val row = mainRow ?: return
+        val narrow = com.astrbot.lite.ui.ScreenUtil.isNarrow(context)
+        val bounds = com.astrbot.lite.ui.ScreenUtil.bounds(context)
+        row.orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        val scrollView = row.getChildAt(0)
+        scrollView?.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            if (narrow) 0 else ViewGroup.LayoutParams.MATCH_PARENT,
+            1f,
+        )
+        val tc = toolCol
+        if (tc != null) {
+            if (narrow) {
+                // 窄屏：工具按钮改成紧凑的单行横排，不再竖着吃掉整块高度；
+                // 竖排会让按钮列挤在内容中间、把后面的设置项顶出屏幕。
+                tc.orientation = LinearLayout.HORIZONTAL
+                tc.setPadding(0, dp(8), 0, 0)
+                tc.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+                for (i in 0 until tc.childCount) {
+                    tc.getChildAt(i).layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    ).apply { bottomMargin = 0 }
+                }
+            } else {
+                tc.orientation = LinearLayout.VERTICAL
+                tc.setPadding(dp(8), 0, 0, 0)
+                tc.layoutParams = LinearLayout.LayoutParams(
+                    dp(96),
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+                for (i in 0 until tc.childCount) {
+                    tc.getChildAt(i).layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = dp(6) }
+                }
+            }
+        }
+        // 日志区降为次要：竖屏取最小高度（只露一行），宽屏按比例放大，
+        // 保证后面的「对话记录 / 关于」设置项不被顶出屏幕。
+        val logH = if (narrow) {
+            dp(120)
+        } else {
+            (bounds.height() * 0.28f).toInt().coerceIn(dp(140), dp(220))
+        }
+        logScroll?.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            logH,
+        )
+        logScroll?.minimumHeight = dp(120)
+        post { DpadFocus.apply(this) }
+    }
+
     fun refresh() {
         try {
             switchKnowledge.isChecked = Config.knowledgeEnabled
@@ -705,6 +811,7 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
             .setNegativeButton("取消", null)
             .create()
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
             dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
@@ -748,10 +855,15 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
 
     private fun section(t: String): TextView = TextView(context).apply {
         text = t
-        textSize = 16f
+        textSize = 15f
         setTypeface(typeface, Typeface.BOLD)
         setTextColor(color(R.color.textMain))
-        setPadding(0, dp(12), 0, dp(6))
+        // 1.7.401：左侧主色强调竖条（紫→珊瑚渐变），统一分区标题样式
+        val accent = resources.getDrawable(R.drawable.section_accent, null)
+        accent.setBounds(0, 0, dp(4), dp(16))
+        setCompoundDrawables(accent, null, null, null)
+        compoundDrawablePadding = dp(7)
+        setPadding(0, dp(14), 0, dp(7))
     }
 
     private fun shareConfig() {
@@ -770,4 +882,104 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
     private fun toast(s: String) = Toast.makeText(context, s, Toast.LENGTH_SHORT).show()
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
     private fun color(id: Int): Int = resources.getColor(id, null)
+}
+
+/**
+ * 1.7.399：工具按钮的功能图案（自绘 Canvas 线稿，非 emoji）——
+ * 按控件尺寸等比绘制，实色描边，白底上清晰可辨。
+ */
+private class ToolIconView(ctx: Context, private val kind: Int) : View(ctx) {
+    private val density = resources.displayMetrics.density
+    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFF3F5BF6.toInt() // 1.7.402：与主色一致的蓝色
+        strokeWidth = 2f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val solid = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xFF3F5BF6.toInt()
+    }
+    private val p = Path()
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        when (kind) {
+            SettingsTab.ICON_BOOK -> drawBook(canvas, w, h)
+            SettingsTab.ICON_FLASK -> drawFlask(canvas, w, h)
+            SettingsTab.ICON_CHIP -> drawChip(canvas, w, h)
+            SettingsTab.ICON_PEOPLE -> drawPeople(canvas, w, h)
+            SettingsTab.ICON_UPLOAD -> drawArrowTray(canvas, w, h, up = true)
+            SettingsTab.ICON_DOWNLOAD -> drawArrowTray(canvas, w, h, up = false)
+        }
+    }
+
+    /** 知识库：书本（封面 + 书脊 + 两行字） */
+    private fun drawBook(c: Canvas, w: Float, h: Float) {
+        c.drawRoundRect(RectF(w * 0.22f, h * 0.14f, w * 0.78f, h * 0.86f), w * 0.05f, w * 0.05f, stroke)
+        c.drawLine(w * 0.37f, h * 0.14f, w * 0.37f, h * 0.86f, stroke)
+        c.drawLine(w * 0.45f, h * 0.38f, w * 0.70f, h * 0.38f, stroke)
+        c.drawLine(w * 0.45f, h * 0.54f, w * 0.70f, h * 0.54f, stroke)
+    }
+
+    /** 测试：锥形烧瓶（瓶颈 + 液面 + 气泡） */
+    private fun drawFlask(c: Canvas, w: Float, h: Float) {
+        c.drawLine(w * 0.36f, h * 0.12f, w * 0.64f, h * 0.12f, stroke)
+        c.drawLine(w * 0.43f, h * 0.12f, w * 0.43f, h * 0.36f, stroke)
+        c.drawLine(w * 0.57f, h * 0.12f, w * 0.57f, h * 0.36f, stroke)
+        p.reset()
+        p.moveTo(w * 0.43f, h * 0.36f)
+        p.lineTo(w * 0.24f, h * 0.84f)
+        p.lineTo(w * 0.76f, h * 0.84f)
+        p.lineTo(w * 0.57f, h * 0.36f)
+        c.drawPath(p, stroke)
+        c.drawLine(w * 0.31f, h * 0.62f, w * 0.69f, h * 0.62f, stroke)
+        c.drawCircle(w * 0.50f, h * 0.74f, w * 0.045f, solid)
+    }
+
+    /** 知识库模型：芯片（外框 + 内芯 + 四边引脚） */
+    private fun drawChip(c: Canvas, w: Float, h: Float) {
+        c.drawRoundRect(RectF(w * 0.28f, h * 0.28f, w * 0.72f, h * 0.72f), w * 0.06f, w * 0.06f, stroke)
+        c.drawRoundRect(RectF(w * 0.42f, h * 0.42f, w * 0.58f, h * 0.58f), w * 0.03f, w * 0.03f, stroke)
+        val pin = 2.5f * density
+        c.drawLine(w * 0.40f, h * 0.28f, w * 0.40f, h * 0.28f - pin, stroke)
+        c.drawLine(w * 0.60f, h * 0.28f, w * 0.60f, h * 0.28f - pin, stroke)
+        c.drawLine(w * 0.40f, h * 0.72f, w * 0.40f, h * 0.72f + pin, stroke)
+        c.drawLine(w * 0.60f, h * 0.72f, w * 0.60f, h * 0.72f + pin, stroke)
+        c.drawLine(w * 0.28f, h * 0.40f, w * 0.28f - pin, h * 0.40f, stroke)
+        c.drawLine(w * 0.28f, h * 0.60f, w * 0.28f - pin, h * 0.60f, stroke)
+        c.drawLine(w * 0.72f, h * 0.40f, w * 0.72f + pin, h * 0.40f, stroke)
+        c.drawLine(w * 0.72f, h * 0.60f, w * 0.72f + pin, h * 0.60f, stroke)
+    }
+
+    /** 名单管理：两个人像（头 + 肩） */
+    private fun drawPeople(c: Canvas, w: Float, h: Float) {
+        c.drawCircle(w * 0.38f, h * 0.30f, w * 0.10f, stroke)
+        c.drawArc(RectF(w * 0.16f, h * 0.44f, w * 0.60f, h * 0.90f), 180f, 180f, false, stroke)
+        c.drawCircle(w * 0.64f, h * 0.34f, w * 0.075f, stroke)
+        c.drawArc(RectF(w * 0.50f, h * 0.50f, w * 0.84f, h * 0.84f), 200f, 140f, false, stroke)
+    }
+
+    /** 导出/导入配置：箭头 + 托盘（up=true 箭头朝上=导出，向下=导入） */
+    private fun drawArrowTray(c: Canvas, w: Float, h: Float, up: Boolean) {
+        val mid = w * 0.5f
+        if (up) {
+            c.drawLine(mid, h * 0.64f, mid, h * 0.18f, stroke)
+            c.drawLine(mid, h * 0.18f, w * 0.34f, h * 0.36f, stroke)
+            c.drawLine(mid, h * 0.18f, w * 0.66f, h * 0.36f, stroke)
+        } else {
+            c.drawLine(mid, h * 0.18f, mid, h * 0.64f, stroke)
+            c.drawLine(mid, h * 0.64f, w * 0.34f, h * 0.46f, stroke)
+            c.drawLine(mid, h * 0.64f, w * 0.66f, h * 0.46f, stroke)
+        }
+        p.reset()
+        p.moveTo(w * 0.22f, h * 0.62f)
+        p.lineTo(w * 0.22f, h * 0.86f)
+        p.lineTo(w * 0.78f, h * 0.86f)
+        p.lineTo(w * 0.78f, h * 0.62f)
+        c.drawPath(p, stroke)
+    }
 }

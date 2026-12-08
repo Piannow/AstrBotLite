@@ -23,9 +23,15 @@ object Storage {
     @Volatile
     private var base: File? = null
 
+    /** 1.7.322：应用级 Context（插件页面读深色模式/i18n/下载目录用） */
+    @Volatile
+    var appContext: Context? = null
+        private set
+
     /** 在 App 启动时调用一次；重复调用幂等 */
     @Synchronized
     fun init(ctx: Context) {
+        if (appContext == null) appContext = ctx.applicationContext
         if (base != null) return
         val app = ctx.applicationContext
         val root = resolveRoot(app)

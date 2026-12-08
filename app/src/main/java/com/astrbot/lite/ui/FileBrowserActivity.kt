@@ -37,6 +37,7 @@ class FileBrowserActivity : Activity() {
     private lateinit var lv: ListView
     private var curDir: File = Environment.getExternalStorageDirectory()
     private var extFilter: List<String> = emptyList()
+    private var pickDir = false
     private var items: List<FileItem> = emptyList()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,9 +50,10 @@ class FileBrowserActivity : Activity() {
         extFilter = intent.getStringExtra("ext")
             ?.split(",")?.map { it.trim().lowercase() }?.filter { it.isNotBlank() }
             ?: emptyList()
+        pickDir = intent.getBooleanExtra("pick_dir", false)
         buildUI()
         refresh()
-        Logs.info("[文件浏览] 打开 $curDir")
+        Logs.info("[文件浏览] 打开 $curDir" + if (pickDir) "（可选目录）" else "")
     }
 
     private fun buildUI() {
@@ -79,6 +81,7 @@ class FileBrowserActivity : Activity() {
             maxLines = 1
         }
         titleBar.addView(tvPath, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (pickDir) titleBar.addView(makeBtn("选此目录") { confirmDir() })
         titleBar.addView(makeBtn("上级") { goUp() })
         titleBar.addView(makeBtn("取消") { finish() })
 
@@ -176,9 +179,35 @@ class FileBrowserActivity : Activity() {
     }
 
     private fun confirmSelection(file: File) {
-        val result = Intent().apply { data = android.net.Uri.fromFile(file) }
+        val result = Intent().apply {
+            data = android.net.Uri.fromFile(file)
+            putExtra("path", file.absolutePath)
+        }
         setResult(RESULT_OK, result)
         Logs.info("[文件浏览] 已选：${file.absolutePath}")
+        finish()
+    }
+
+    /** 当前目录作为选择结果；同时把目录内匹配的文件路径一并返回（file 类型配置用） */
+    private fun confirmDir() {
+        val paths = ArrayList<String>()
+        val exts = extFilter.ifEmpty {
+            listOf(".txt", ".md", ".markdown", ".json", ".yaml", ".yml", ".csv", ".log")
+        }
+        val limit = 500
+        curDir.walkTopDown()
+            .onEnter { !it.isHidden }
+            .filter { it.isFile && !it.isHidden && it.canRead() }
+            .filter { f -> exts.any { f.name.lowercase().endsWith(it) } }
+            .take(limit)
+            .forEach { paths.add(it.absolutePath) }
+        val result = Intent().apply {
+            data = android.net.Uri.fromFile(curDir)
+            putExtra("path", curDir.absolutePath)
+            putStringArrayListExtra("files", paths)
+        }
+        setResult(RESULT_OK, result)
+        Logs.info("[文件浏览] 已选目录：${curDir.absolutePath}（匹配文件 ${paths.size} 个）")
         finish()
     }
 

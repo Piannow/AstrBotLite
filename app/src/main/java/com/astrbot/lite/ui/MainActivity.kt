@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
@@ -14,19 +15,29 @@ import com.astrbot.lite.R
 import com.astrbot.lite.core.Config
 import com.astrbot.lite.service.BotService
 import com.astrbot.lite.ui.tabs.AccountTab
+import com.astrbot.lite.ui.tabs.ModelTab
 import com.astrbot.lite.ui.tabs.PersonaTab
 import com.astrbot.lite.ui.tabs.PluginTab
 import com.astrbot.lite.ui.tabs.SettingsTab
 import java.util.HashMap
 
 /**
- * 主控制台：底部 4 个标签（状态 / 人设卡 / 插件 / 设置）
+ * 主控制台：底部 5 个标签（人设卡 / 账号 / 模型 / 插件 / 设置）
  */
 class MainActivity : Activity() {
+
+    companion object {
+        const val TAB_ACCOUNT = 0
+        const val TAB_PERSONA = 1
+        const val TAB_MODEL = 2
+        const val TAB_PLUGIN = 3
+        const val TAB_SETTINGS = 4
+    }
 
     private lateinit var content: FrameLayout
     private lateinit var accountTab: AccountTab
     private lateinit var personaTab: PersonaTab
+    private lateinit var modelTab: ModelTab
     private lateinit var pluginTab: PluginTab
     private lateinit var settingsTab: SettingsTab
 
@@ -41,10 +52,11 @@ class MainActivity : Activity() {
 
         accountTab = AccountTab(this)
         personaTab = PersonaTab(this)
+        modelTab = ModelTab(this)
         pluginTab = PluginTab(this)
         settingsTab = SettingsTab(this)
 
-        listOf(accountTab, personaTab, pluginTab, settingsTab).forEach {
+        listOf(accountTab, personaTab, modelTab, pluginTab, settingsTab).forEach {
             content.addView(
                 it,
                 FrameLayout.LayoutParams(
@@ -54,10 +66,11 @@ class MainActivity : Activity() {
             )
         }
 
-        tabs[0] = findViewById<TextView>(R.id.tabAccount) to accountTab
-        tabs[1] = findViewById<TextView>(R.id.tabPersona) to personaTab
-        tabs[2] = findViewById<TextView>(R.id.tabPlugin) to pluginTab
-        tabs[3] = findViewById<TextView>(R.id.tabSettings) to settingsTab
+        tabs[TAB_ACCOUNT] = findViewById<TextView>(R.id.tabAccount) to accountTab
+        tabs[TAB_PERSONA] = findViewById<TextView>(R.id.tabPersona) to personaTab
+        tabs[TAB_MODEL] = findViewById<TextView>(R.id.tabModel) to modelTab
+        tabs[TAB_PLUGIN] = findViewById<TextView>(R.id.tabPlugin) to pluginTab
+        tabs[TAB_SETTINGS] = findViewById<TextView>(R.id.tabSettings) to settingsTab
 
         for ((idx, pair) in tabs) {
             pair.first.setOnClickListener { switchTab(idx) }
@@ -69,7 +82,7 @@ class MainActivity : Activity() {
         // 机顶盒 DPad 焦点增强：给所有可交互控件套醒目的焦点高亮，方向键移动时能看清光标在哪
         DpadFocus.apply(findViewById<android.view.View>(R.id.content))
         DpadFocus.apply(findViewById<android.view.View>(R.id.bottomBar))
-        switchTab(0)
+        switchTab(TAB_ACCOUNT)
 
         requestNotifPermissionIfNeeded()
         requestStoragePermissionIfNeeded()
@@ -97,11 +110,22 @@ class MainActivity : Activity() {
             }
             // 修复（1.7.179）：启动页已弹过同一份崩溃栈时不再重复弹（拷贝仍保留，便于外拉）
             if (InitActivity.crashDialogShown) return
+            // 1.7.397：同一份崩溃栈最多提示 3 次，避免每次启动都被弹窗打扰；
+            // 新崩溃会覆盖 crash_last.txt，内容指纹变化后计数自动归零，可再次提示。
+            val sp = getSharedPreferences("crash_prompt", MODE_PRIVATE)
+            val sig = text.length.toString() + "-" + text.hashCode()
+            var shown = sp.getInt("shown_count", 0)
+            if (sp.getString("sig", "") != sig) {
+                shown = 0
+                sp.edit().putString("sig", sig).apply()
+            }
+            if (shown >= 3) return
+            sp.edit().putInt("shown_count", shown + 1).apply()
             android.app.AlertDialog.Builder(this)
                 .setTitle("上次运行崩溃了（内容可长按选择复制）")
                 .setMessage(text.take(4000))
                 .setPositiveButton("知道了", null)
-                .show()
+                .showFitted(this, fitHeight = true)
         } catch (_: Throwable) {
         }
     }
@@ -116,13 +140,28 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 不重建 Activity：让各页签按新的窗口尺寸原地调整布局，保留当前页签、滚动位置和焦点状态。
+        // 用 post 等配置变更后的窗口尺寸稳定再排，避免拿到旧 bounds。
+        content.post {
+            accountTab.relayout()
+            personaTab.relayout()
+            modelTab.relayout()
+            pluginTab.relayout()
+            settingsTab.relayout()
+            DpadFocus.apply(content)
+            DpadFocus.apply(findViewById<View>(R.id.bottomBar))
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         accountTab.attach()
         // 修复（1.7.183）：从后台回到前台时，若停留在设置页，日志监听已在 onPause 注销，
         // 这里按当前页签补挂，否则设置页日志从此不再实时追加
         when (currentTab) {
-            3 -> settingsTab.onAttachForLog()
+            TAB_SETTINGS -> settingsTab.onAttachForLog()
         }
     }
 
@@ -142,7 +181,7 @@ class MainActivity : Activity() {
             kc == KeyEvent.KEYCODE_DPAD_CENTER ||
             kc == KeyEvent.KEYCODE_ENTER ||
             kc == KeyEvent.KEYCODE_BACK
-        if (isDpad && currentTab == 2) {
+        if (isDpad && currentTab == TAB_PLUGIN) {
             if (action == KeyEvent.ACTION_DOWN) {
                 if (pluginTab.handleDpadKey(kc, event)) {
                     return true
@@ -162,50 +201,47 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 公开供子 Tab（如插件页账号卡）跨页跳转使用；0=账号 */
+    /** 公开供子 Tab（如插件页账号卡、账号页模型选择）跨页跳转使用；0=账号 */
     fun switchTab(idx: Int) {
         if (idx == currentTab) return
         // 离开设置页：注销日志监听（否则监听器随切页累积，日志重复显示且泄漏旧页面）
-        if (currentTab == 3) settingsTab.onDetach()
+        if (currentTab == TAB_SETTINGS) settingsTab.onDetach()
         currentTab = idx
         for ((i, pair) in tabs) {
             val tv = pair.first
             val on = i == idx
             pair.second.visibility = if (on) View.VISIBLE else View.GONE
-            tv.setTextColor(resources.getColor(if (on) R.color.colorPrimary else R.color.textSub, null))
-            tv.setTextSize(if (on) 15f else 14f)
+            // 1.7.400：图标 + 文字页签；选中态 = 浅主色胶囊底 + 主色图标文字（1.7.402 回归蓝色）
+            val tint = resources.getColor(if (on) R.color.colorPrimary else R.color.textSub, null)
+            tv.setTextColor(tint)
             tv.setTypeface(tv.typeface, if (on) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-            updateTabIndicator(tv, on)
+            tv.compoundDrawableTintList = android.content.res.ColorStateList.valueOf(tint)
+            tv.background = if (on) resources.getDrawable(R.drawable.tab_pill, null) else null
+            com.astrbot.lite.ui.DpadFocus.syncBase(tv)
         }
         when (idx) {
-            0 -> accountTab.attach()
-            1 -> personaTab.refresh()
-            2 -> pluginTab.refresh()
-            3 -> settingsTab.refresh()
+            TAB_ACCOUNT -> accountTab.attach()
+            TAB_PERSONA -> personaTab.refresh()
+            TAB_MODEL -> modelTab.refresh()
+            TAB_PLUGIN -> pluginTab.refresh()
+            TAB_SETTINGS -> settingsTab.refresh()
         }
         // 机顶盒 DPad：切页后把焦点放到新页第一个可操作控件，方向键即可开始操作
         val shown = tabs[idx]?.second
         shown?.post {
             if (shown.isShown) {
-                DpadFocus.firstFocusable(shown)?.requestFocus()
+                // 账号页优先落账号卡；模型页优先落第一张供应商卡的模型行，而不是右上角按钮
+                when (idx) {
+                    TAB_ACCOUNT -> accountTab.focusFirstCard()
+                    TAB_MODEL -> modelTab.focusFirst()
+                    else -> DpadFocus.firstFocusable(shown)?.requestFocus()
+                }
             }
         }
     }
 
-    /** 页签选中指示：文字下方一条圆角小横条（不动 background，避免与焦点高亮互相覆盖） */
+    /** 页签选中指示已改为胶囊底色（1.7.400），保留空实现兼容旧调用点 */
     private fun updateTabIndicator(tv: TextView, on: Boolean) {
-        if (!on) {
-            tv.setCompoundDrawablesWithIntrinsicBounds(null, null, null, null)
-            return
-        }
-        val d = resources.displayMetrics.density
-        val ind = android.graphics.drawable.GradientDrawable().apply {
-            setColor(resources.getColor(R.color.colorPrimary, null))
-            cornerRadius = 2 * d
-            setSize((30 * d).toInt(), (3 * d).toInt())
-        }
-        tv.setCompoundDrawablesWithIntrinsicBounds(null, null, null, ind)
-        tv.compoundDrawablePadding = (2 * d).toInt()
     }
 
     private fun requestNotifPermissionIfNeeded() {

@@ -205,6 +205,7 @@ class KnowledgeActivity : Activity() {
             .setNegativeButton("取消", null)
             .create()
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, this, fitHeight = true)
             dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
@@ -249,7 +250,7 @@ class KnowledgeActivity : Activity() {
             .setTitle("条目详情")
             .setMessage(info.toString())
             .setPositiveButton("关闭", null)
-            .show()
+            .showFitted(this, fitHeight = true)
     }
 
     private fun confirmDelete(entry: KnowledgeEntry) {

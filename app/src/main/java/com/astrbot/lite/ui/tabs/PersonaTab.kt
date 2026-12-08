@@ -17,6 +17,7 @@ import android.widget.Toast
 import com.astrbot.lite.R
 import com.astrbot.lite.core.Persona
 import com.astrbot.lite.core.PersonaManager
+import com.astrbot.lite.ui.showFitted
 
 /**
  * 人设卡标签页：新建 / 编辑 / 删除 / 设为当前 / 导入 / 导出
@@ -117,6 +118,11 @@ class PersonaTab(private val act: Activity) : LinearLayout(act) {
         refresh()
     }
 
+    /** 人设页本身是纵向 MATCH_PARENT，旋转无需重建，仅重新套焦点高亮 */
+    fun relayout() {
+        post { com.astrbot.lite.ui.DpadFocus.apply(this) }
+    }
+
     fun refresh() {
         personas = PersonaManager.list()
         selectedIndex = selectedIndex.coerceIn(0, (personas.size - 1).coerceAtLeast(0))
@@ -179,7 +185,7 @@ class PersonaTab(private val act: Activity) : LinearLayout(act) {
                 toast("已创建：$n")
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showFitted(act, fitHeight = true)
     }
 
     private fun editDialog(p: Persona) {
@@ -215,7 +221,7 @@ class PersonaTab(private val act: Activity) : LinearLayout(act) {
                 toast("已保存")
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showFitted(act, fitHeight = true)
     }
 
     private fun export(p: Persona) {
@@ -272,8 +278,9 @@ class PersonaTab(private val act: Activity) : LinearLayout(act) {
                 // 机顶盒 DPad：方向键选中的行用高亮背景；其次标记当前生效人设
                 setBackgroundColor(
                     when {
-                        position == selectedIndex -> Color.parseColor("#BBDEFB")
-                        active -> Color.parseColor("#E8EAF6")
+                        // 1.7.402：回归蓝色系，选中行浅主色、当前生效更淡
+                        position == selectedIndex -> Color.parseColor("#E9EEFF")
+                        active -> Color.parseColor("#F2F5FF")
                         else -> Color.TRANSPARENT
                     },
                 )

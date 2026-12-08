@@ -52,7 +52,7 @@ internal object QQPanelSync {
                 p.id != "image2image" &&
                 // 图生图已下线（1.7.70）：残留安装不出死条目
                 p.enabled &&
-                p.trigger == "passive" &&
+                (p.trigger == "passive" || p.type == "python") &&
                 p.commands.any { it.match.trim().isNotEmpty() }
         }
         // 固定顺序：网盘/看番/Gal 靠前（在任何 QQ 客户端的可视区），未列出的插件按名称靠后

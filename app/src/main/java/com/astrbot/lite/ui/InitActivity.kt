@@ -10,6 +10,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import com.astrbot.lite.R
+import com.astrbot.lite.core.AiPool
 import com.astrbot.lite.core.Config
 import com.astrbot.lite.core.LogLine
 import com.astrbot.lite.core.Logs
@@ -80,7 +81,15 @@ class InitActivity : Activity() {
             postProgress(100, "完成")
             Thread.sleep(250)
             runOnUiThread {
-                val go = if (!Config.isQqConfigured() || !Config.isAiConfigured()) {
+                // 只有「没走过引导」且「QQ 或 AI 确实没配」时才弹向导；
+                // AI 判断走 AiPool（兼容 AI 池模式），避免只在池里配了却每次启动都弹
+                val needSetup = !Config.wizardDone &&
+                    (!Config.isQqConfigured() || !AiPool.chatConfigured("chat"))
+                Logs.info(
+                    "[启动] 引导检查：wizardDone=${Config.wizardDone} " +
+                        "qq=${Config.isQqConfigured()} ai=${AiPool.chatConfigured("chat")} → 弹向导=$needSetup",
+                )
+                val go = if (needSetup) {
                     Intent(this, WizardActivity::class.java)
                 } else {
                     Intent(this, MainActivity::class.java)

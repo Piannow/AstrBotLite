@@ -24,6 +24,10 @@ data class Account(
     var apiBase: String,
     var env: String, // "prod" | "sandbox"
     val createdAt: Long = System.currentTimeMillis(),
+    /** 该账号选用的 AI 供应商条目（AiPoolEntry.id）；空=跟随全局默认 */
+    var chatEntryId: String = "",
+    /** 该账号选用的具体模型；空=用供应商默认模型 */
+    var chatModel: String = "",
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -33,6 +37,8 @@ data class Account(
         .put("apiBase", apiBase)
         .put("env", env)
         .put("createdAt", createdAt)
+        .put("chatEntryId", chatEntryId)
+        .put("chatModel", chatModel)
 
     companion object {
         fun fromJson(o: JSONObject): Account = Account(
@@ -43,6 +49,8 @@ data class Account(
             apiBase = o.optString("apiBase", "https://api.sgroup.qq.com"),
             env = o.optString("env", "prod"),
             createdAt = o.optLong("createdAt", System.currentTimeMillis()),
+            chatEntryId = o.optString("chatEntryId", ""),
+            chatModel = o.optString("chatModel", ""),
         )
     }
 }
@@ -54,6 +62,9 @@ data class Account(
  */
 object AccountManager {
     private const val MARKER = ".accounts"
+
+    /** 自动补建账号时使用的名字 */
+    const val AUTO_ACCOUNT_NAME = "(＾Ｕ＾)"
 
     @Volatile private var activeAccountId: String = ""
 
@@ -107,13 +118,20 @@ object AccountManager {
         Logs.info("[账号] 切换到 ${get(id)?.name ?: id}")
     }
 
-    /** 新增账号并立即激活 */
+    /** 新增账号：只有第一个账号自动激活；后续新增不改变当前激活账号
+     *  （1.7.404 修复：新增即激活会让"没选择过的账号"出现蓝框，用户以为选错了） */
     fun add(name: String, appId: String, secret: String, apiBase: String, env: String): Account {
         val a = Account("acc_" + System.currentTimeMillis(), name, appId, secret, apiBase, env)
         val list = loadAll().toMutableList()
+        val wasEmpty = list.isEmpty()
         list.add(a)
-        activeAccountId = a.id
-        persistList(list, activeAccountId)
+        val active = if (wasEmpty) {
+            activeAccountId = a.id
+            a.id
+        } else {
+            activeId()
+        }
+        persistList(list, active)
         Logs.info("[账号] 新增 ${a.name}（appId=$appId, env=$env）")
         return a
     }
@@ -142,6 +160,32 @@ object AccountManager {
         target.env = env
         persistList(list, activeAccountId)
         return true
+    }
+
+    /** 设置账号选用的 AI 供应商与模型；entryId 空=跟随全局默认 */
+    fun setChat(id: String, entryId: String, model: String): Boolean {
+        val list = loadAll().toMutableList()
+        val target = list.firstOrNull { it.id == id } ?: return false
+        target.chatEntryId = entryId
+        target.chatModel = model
+        persistList(list, activeAccountId)
+        Logs.info("[账号] ${target.name} 模型 → ${entryId.ifBlank { "跟随默认" }} / ${model.ifBlank { "默认模型" }}")
+        return true
+    }
+
+    /** 供应商被删除：所有引用它的账号恢复“跟随默认” */
+    fun clearChatRefs(entryId: String) {
+        if (entryId.isBlank()) return
+        val list = loadAll()
+        var changed = false
+        for (a in list) {
+            if (a.chatEntryId == entryId) {
+                a.chatEntryId = ""
+                a.chatModel = ""
+                changed = true
+            }
+        }
+        if (changed) persistList(list, activeAccountId)
     }
 
     /** 是否已配置（有激活账号且其 appId/secret 非空） */
@@ -201,6 +245,22 @@ object AccountManager {
     }
 
     /**
+     * 账号兜底：只要 AI 已配置，就必须有一个账号作为载体（BotEngine / 插件作用域都按账号走）。
+     * 覆盖“旧版只填了 API、从没建过账号”的升级场景；已有账号时不动。
+     */
+    fun ensureForAi() {
+        if (loadAll().isNotEmpty()) return
+        val aiReady = try {
+            AiPool.chatConfigured("chat")
+        } catch (_: Throwable) {
+            Config.isAiConfigured()
+        }
+        if (!aiReady) return
+        add(AUTO_ACCOUNT_NAME, Config.qqAppId, Config.qqSecret, Config.qqApiBase, Config.qqEnv)
+        Logs.info("[账号] AI 已配置但没有账号，已自动创建载体账号「$AUTO_ACCOUNT_NAME」")
+    }
+
+    /**
      * 首次升级迁移：旧版没有 accounts.json，但 SharedPreferences 里有 qqAppId/qqSecret，
      * 把这套旧凭证变成第一条账号 "acc_default" 并激活，保证老用户无感升级。
      * 同时在有旧版全局插件时，把 plugins/ 迁到 plugins/acc_default/，让默认账号能继续
@@ -216,7 +276,7 @@ object AccountManager {
         if (appId.isBlank()) return
         val a = Account(
             "acc_default",
-            "默认机器人",
+            AUTO_ACCOUNT_NAME,
             appId,
             secret,
             Config.qqApiBase,

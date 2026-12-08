@@ -129,11 +129,11 @@ object ContextManager {
         val sb = StringBuilder()
         for (m in oldest) {
             val who = if (m.role == "user") {
-                m.sender?.takeIf { it.isNotBlank() } ?: "用户"
+                "{" + (m.sender?.takeIf { it.isNotBlank() } ?: "用户") + "}"
             } else {
                 "AI"
             }
-            // 用「X 说：内容」句式，明确冒号前是说话者名字（可能是任意短语），避免摘要模型把名字当内容
+            // 用「{名字} 说：内容」句式：花括号包住的永远是说话者名字（可能是任意短语），避免摘要模型把名字当内容
             sb.append("$who 说：${m.content}\n")
         }
         val sys = "你是对话记忆整理助手。请把下面的对话历史压缩成一段简洁的中文摘要，务必保留：\n" +
@@ -153,10 +153,10 @@ object ContextManager {
     // ---------------- 群聊说话人标注（读期渲染，不污染历史） ----------------
     fun renderForAi(msg: ChatMsg, kind: String): ChatMsg {
         if (kind == "group" && speakerMarkEnabled() && msg.role == "user") {
-            // 用「名字 说：内容」的句式：让“说”明确标记名字只是说话者，
-            // 避免纯“昵称：内容”时，AI 把不像人名的昵称（如“我喜欢猫”）误当成消息内容。
+            // 用「{名字} 说：内容」的句式：花括号明确包住说话者名字（可能是任意短语），
+            // 避免纯“昵称：内容”时 AI 把不像人名的昵称（如“我喜欢猫”）误当成消息内容。
             val name = msg.sender?.takeIf { it.isNotBlank() }
-            if (name != null) return msg.copy(content = "$name 说：" + msg.content)
+            if (name != null) return msg.copy(content = "{$name} 说：" + msg.content)
         }
         return msg
     }

@@ -29,13 +29,14 @@ object DpadFocus {
     /** 不可见：控件在页面焦点顺序表中的下标（用户看不到，仅用于方向键定位） */
     internal const val TAG_ORDER = 0x0A12_0004
 
-    private const val FOCUS_COLOR = "#4C6FFF" // 主色：获得焦点的实心背景（现代亮蓝）
-    private const val FOCUS_LIGHT = "#E8EEFF" // 浅主色：输入框用淡背景
+    // 1.7.402 回归蓝色主色：与 colors.xml colorPrimary 一致
+    private const val FOCUS_COLOR = "#3F5BF6"
+    private const val FOCUS_LIGHT = "#E9EEFF" // 浅主色：输入框/容器用淡蓝底
     private const val FOCUS_STROKE = "#FFFFFF" // 焦点描边：内圈白线，提升层次
 
     /** 给单个控件加焦点高亮（幂等）。列表行内的按钮在 getView 里调用。 */
-    /** 给可聚焦 ViewGroup 容器加高亮（仅改背景不改文字） */
-    fun highlightGroup(v: View) {
+    /** 给可聚焦 ViewGroup 容器加高亮（仅改背景不改文字）；cornerDp=0 时保持直角（方形按钮） */
+    fun highlightGroup(v: View, cornerDp: Float = 8f) {
         if (v.getTag(TAG_HL) == true) return
         v.setTag(TAG_HL, true)
         v.setOnFocusChangeListener { view, has ->
@@ -44,7 +45,7 @@ object DpadFocus {
                 view.setTag(TAG_BG, view.background)
                 view.background = GradientDrawable().apply {
                     setColor(Color.parseColor(FOCUS_LIGHT))
-                    cornerRadius = 8 * d
+                    cornerRadius = cornerDp * d
                     setStroke((2 * d).toInt(), Color.parseColor(FOCUS_COLOR))
                 }
                 view.elevation = 6 * d
@@ -60,7 +61,9 @@ object DpadFocus {
         }
     }
 
-    fun highlight(v: View) {
+    /** 给单个控件加焦点高亮（幂等）。列表行内的按钮在 getView 里调用。
+     *  cornerDp：焦点背景的圆角，方形按钮传 0 保持直角（1.7.398）。 */
+    fun highlight(v: View, cornerDp: Float = 8f) {
         // 容器（ScrollView/LinearLayout 等）不做背景覆盖：容器拿焦点时整块变蓝且确定键无响应，
         // 焦点应始终落在叶子控件上（firstFocusable 已保证），这里再兜一层。
         if (v is ViewGroup) return
@@ -82,10 +85,10 @@ object DpadFocus {
                     }
                     view.setTextColor(Color.parseColor("#1A1D26"))
                 } else {
-                    // 按钮/文本：圆角实心 + 白色描边，比原来的方块更精致醒目
+                    // 按钮/文本：实心主色 + 白色描边；cornerDp=0 时保持直角（方形按钮）
                     view.background = GradientDrawable().apply {
                         setColor(Color.parseColor(FOCUS_COLOR))
-                        cornerRadius = 8 * d
+                        cornerRadius = cornerDp * d
                         setStroke((2 * d).toInt(), Color.parseColor(FOCUS_STROKE))
                     }
                     if (view is TextView) view.setTextColor(Color.WHITE)
@@ -165,10 +168,289 @@ object DpadFocus {
      * 列表内部行不参与（由列表自身的选中机制管理），只把列表容器当一个节点。
      */
     fun markFocusOrder(root: View): List<View> {
-        val out = mutableListOf<View>()
-        collectOrdered(root, out)
+        val out = orderedFocusables(root)
         out.forEachIndexed { i, v -> v.setTag(TAG_ORDER, i) }
         return out
+    }
+
+    /** 按先序遍历（视觉从上到下、从左到右）收集所有可聚焦叶子控件；滑动容器只算一个节点。 */
+    private fun orderedFocusables(root: View): MutableList<View> {
+        val out = mutableListOf<View>()
+        collectOrdered(root, out)
+        return out
+    }
+
+    /**
+     * 左右键焦点遍历：弹窗里常见"一行多按钮"（获取模型列表/全部勾选/测试，或 全选/反选/清空）。
+     * 默认的几何 focusSearch 会把焦点跳到下方几何更接近的控件（实测：在「全部勾选」按右跳到下一行的「测试」），
+     * 控件全宽布局时右键又原地不动，遥控器很难用。这里对一行内并排的控件强制走"视觉顺序 +1/-1"。
+     * 只接管同一父容器内并排（左右相邻、垂直方向有重叠）的情形，其余保持系统默认行为，
+     * 这样 EditText 的左右移动光标、横向滚动、跨行跳转都不受影响。
+     */
+    fun chainHorizontal(root: ViewGroup) {
+        val stack = ArrayDeque<ViewGroup>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val g = stack.removeLast()
+            for (i in 0 until g.childCount) {
+                val c = g.getChildAt(i)
+                if (c is ViewGroup) stack.addLast(c)
+                if (isTextInput(c)) continue
+                if (c.isFocusable) attachHorizontal(c, g)
+            }
+        }
+    }
+
+    private fun isTextInput(v: View): Boolean =
+        v is EditText || v is android.widget.Spinner
+
+    private fun attachHorizontal(v: View, parent: ViewGroup) {
+        val prev = v.getTag(TAG_HKEY) as? View.OnKeyListener
+        val listener = View.OnKeyListener { view, keyCode, event ->
+            if (event.action != android.view.KeyEvent.ACTION_DOWN) return@OnKeyListener false
+            if (keyCode != android.view.KeyEvent.KEYCODE_DPAD_LEFT &&
+                keyCode != android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+            ) {
+                return@OnKeyListener false
+            }
+            val target = horizontalSibling(parent, view, right = keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+            if (target == null) return@OnKeyListener false
+            target.requestFocus()
+            true
+        }
+        v.setOnKeyListener { view, keyCode, event ->
+            if (listener.onKey(view, keyCode, event)) return@setOnKeyListener true
+            // 保留外部已装的 keyListener（如卡片上下键、Spinner 逃逸），避免被覆盖
+            prev?.onKey(view, keyCode, event) ?: false
+        }
+        v.setTag(TAG_HKEY, listener)
+    }
+
+    /** 单个控件装左右键链（新增控件时调用，父容器需已存在） */
+    fun attachHorizontalOne(v: View, parent: ViewGroup) {
+        if (isTextInput(v) || !v.isFocusable) return
+        attachHorizontal(v, parent)
+    }
+
+    /**
+     * 二维网格顺序导航（适合「横向多列、每列纵向多行」的弹窗，如账号选模型）：
+     *  · 左右：在同父容器里找垂直重叠的相邻控件；
+     *  · 上下：按视觉顺序表（先序遍历）走上一个/下一个，避免几何搜索在跨列时算错。
+     * 方向键命中 EditText（点击/拖动区较大）时也按顺序表继续走，否则焦点会被输入框"吃掉"下不去。
+     * 重复调用会自动替换上次安装的监听，避免叠加（旧闭包里的顺序表成员可能已被销毁）。
+     */
+    fun chainGrid(root: ViewGroup) {
+        val list = orderedFocusables(root)
+        for (v in list) {
+            val parent = v.parent as? ViewGroup
+            if (parent == null) continue
+            // AdapterView（ListView 等）必须跳过：它自己用方向键管理行选择与滚动，
+            // 给它装 OnKeyListener 会在 DOWN/UP 时把焦点直接 moveBy 到相邻控件，
+            // 表现为"焦点一碰列表就跳走、列表无法逐行导航/滚动"。
+            if (v is android.widget.AdapterView<*>) continue
+            attachGrid(v, parent, root)
+        }
+    }
+
+    private fun attachGrid(v: View, parent: ViewGroup, root: ViewGroup) {
+        val prev = v.getTag(TAG_GKEY) as? View.OnKeyListener ?: v.getTag(TAG_HKEY) as? View.OnKeyListener
+        val listener = View.OnKeyListener { view, keyCode, event ->
+            if (event.action != android.view.KeyEvent.ACTION_DOWN) return@OnKeyListener false
+            val dir = keyCode
+            if (dir != android.view.KeyEvent.KEYCODE_DPAD_LEFT &&
+                dir != android.view.KeyEvent.KEYCODE_DPAD_RIGHT &&
+                dir != android.view.KeyEvent.KEYCODE_DPAD_UP &&
+                dir != android.view.KeyEvent.KEYCODE_DPAD_DOWN
+            ) {
+                return@OnKeyListener false
+            }
+            if (dir == android.view.KeyEvent.KEYCODE_DPAD_LEFT ||
+                dir == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+            ) {
+                val t = horizontalSibling(parent, view, right = dir == android.view.KeyEvent.KEYCODE_DPAD_RIGHT)
+                if (t != null) {
+                    t.requestFocus()
+                    return@OnKeyListener true
+                }
+                // 同行没有邻居：继续按顺序表走，落到上一行/下一行的边缘控件
+            }
+            val cur = orderedFocusables(root)
+            val idx = cur.indexOfFirst { it === view }
+            if (idx < 0) return@OnKeyListener false
+            val step = if (dir == android.view.KeyEvent.KEYCODE_DPAD_UP ||
+                dir == android.view.KeyEvent.KEYCODE_DPAD_LEFT
+            ) {
+                -1
+            } else {
+                1
+            }
+            moveBy(cur, idx, step)
+        }
+        v.setTag(TAG_GKEY, listener)
+        v.setOnKeyListener { view, keyCode, event ->
+            if (listener.onKey(view, keyCode, event)) return@setOnKeyListener true
+            // 保留外部已装的 keyListener（如卡片上下键、Spinner 逃逸），避免被覆盖
+            prev?.onKey(view, keyCode, event) ?: false
+        }
+    }
+
+    private fun moveBy(cur: List<View>, from: Int, step: Int): Boolean {
+        var j = from + step
+        while (j in cur.indices) {
+            val n = cur[j]
+            if (n.isShown && n.isFocusable) {
+                n.requestFocus()
+                return true
+            }
+            j += step
+        }
+        return false
+    }
+
+    private const val TAG_HKEY = 0x0A12_0005
+    private const val TAG_GKEY = 0x0A12_0006
+
+    /**
+     * 让 ScrollView 支持鼠标滚轮滚动。
+     * 滚轮拦截主要由 DragScrollView.dispatchGenericMotionEvent 完成（在事件分发给子控件之前），
+     * 这里保留一个 OnGenericMotionListener 兜底（鼠标正停在 ScrollView 自身空白区时）。
+     */
+    fun enableInnerScroll(sv: android.widget.ScrollView) {
+        sv.setOnGenericMotionListener { v, ev ->
+            if (ev.action == android.view.MotionEvent.ACTION_SCROLL) {
+                val dy = -ev.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL) * v.resources.displayMetrics.density * 40
+                if (dy != 0f) {
+                    sv.scrollBy(0, dy.toInt())
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+    }
+
+    /**
+     * 可"按住拖动"滚动的 ScrollView。
+     *
+     * 为什么需要：弹窗里的行/勾选框/按钮都装了触摸监听（clickOnTouch），拖动时事件被它们消费，
+     * 内层 ScrollView 收不到 MOVE，表现为鼠标按住箭头拖不动列表（滚轮另由 enableInnerScroll 处理）。
+     * 做法：在 onInterceptTouchEvent 里，纵向位移超过 slop 就把整条手势抢过来交给 ScrollView
+     * 自己的滚动+惯性逻辑，抢之前先给子控件补一个 ACTION_CANCEL 取消其按压态，避免松手误触发点击。
+     */
+    class DragScrollView(context: android.content.Context) : android.widget.ScrollView(context) {
+        private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+        private var downY = 0f
+        private var downX = 0f
+        private var intercepted = false
+
+        init {
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+
+        /**
+         * 滚轮在分发给子控件之前就在这里处理：命中行/勾选框/EditText 时子控件不会有机会消费，
+         * 所以"鼠标对准模型列表滚动"能生效。内层列表是外层弹窗的后代，滚轮先到这里，
+         * 消费后外层弹窗不会再滚；鼠标停在列表外（输入框/按钮区）时才轮到外层弹窗滚。
+         */
+        override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
+            // 不要用 (ev.source and SOURCE_CLASS_POINTER) 过滤：鼠标 source=SOURCE_MOUSE(0x2001)，
+            // 与 SOURCE_CLASS_POINTER(0x2) 按位与为 0，会把真实滚轮事件全部漏掉。
+            if (ev.action == android.view.MotionEvent.ACTION_SCROLL) {
+                val dy = -ev.getAxisValue(android.view.MotionEvent.AXIS_VSCROLL) * resources.displayMetrics.density * 40
+                if (dy != 0f) {
+                    // 滚轮事件总会先到最外层 DragScrollView：这里直接转发给鼠标坐标下"最深、且还能朝该方向滚动"
+                    // 的 ScrollView。这样对准内层模型列表滚动时滚的是列表，滚到底后自然滚动外层弹窗。
+                    val dir = if (dy > 0) 1 else -1
+                    val target = findScrollUnder(this, ev.rawX.toInt(), ev.rawY.toInt(), dir) ?: this
+                    target.scrollBy(0, dy.toInt())
+                    return true
+                }
+            }
+            return super.dispatchGenericMotionEvent(ev)
+        }
+
+        /** 递归找坐标 (x,y) 下最深、且还能朝 dir 方向滚动的 ScrollView（rawX/rawY 为屏幕坐标） */
+        private fun findScrollUnder(v: View, x: Int, y: Int, dir: Int): android.widget.ScrollView? {
+            if (v !is ViewGroup) return null
+            val rect = android.graphics.Rect()
+            var best: android.widget.ScrollView? = null
+            for (i in 0 until v.childCount) {
+                val c = v.getChildAt(i)
+                if (c.visibility != View.VISIBLE) continue
+                c.getGlobalVisibleRect(rect)
+                if (!rect.contains(x, y)) continue
+                val deeper = findScrollUnder(c, x, y, dir)
+                if (deeper != null) return deeper
+                if (c is android.widget.ScrollView && c.canScrollVertically(dir)) best = c
+            }
+            return best
+        }
+
+        override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downY = ev.y
+                    downX = ev.x
+                    intercepted = false
+                    // 仍交给子控件：先让点击/焦点逻辑正常工作
+                    super.onInterceptTouchEvent(ev)
+                    return false
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (!intercepted &&
+                        kotlin.math.abs(ev.y - downY) > slop &&
+                        kotlin.math.abs(ev.y - downY) > kotlin.math.abs(ev.x - downX)
+                    ) {
+                        intercepted = true
+                        // 取消子控件按压态，防止松手被当成点击
+                        val cancel = android.view.MotionEvent.obtain(ev)
+                        cancel.action = android.view.MotionEvent.ACTION_CANCEL
+                        super.onInterceptTouchEvent(cancel)
+                        cancel.recycle()
+                        return true
+                    }
+                    return intercepted || super.onInterceptTouchEvent(ev)
+                }
+                android.view.MotionEvent.ACTION_UP,
+                android.view.MotionEvent.ACTION_CANCEL,
+                -> {
+                    val was = intercepted
+                    intercepted = false
+                    if (was) {
+                        super.onInterceptTouchEvent(ev)
+                        return true
+                    }
+                    return false
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+    }
+
+    /** 在 parent 的直接子控件里找左右相邻的可聚焦控件（按 x 排序，要求与当前控件垂直方向重叠）。 */
+    private fun horizontalSibling(parent: ViewGroup, current: View, right: Boolean): View? {
+        val r = android.graphics.Rect()
+        current.getDrawingRect(r)
+        val items = mutableListOf<Pair<View, android.graphics.Rect>>()
+        for (i in 0 until parent.childCount) {
+            val c = parent.getChildAt(i)
+            if (c === current || !c.isShown || !c.isFocusable) continue
+            if (c.width <= 0 || c.height <= 0) continue
+            val cr = android.graphics.Rect()
+            c.getDrawingRect(cr)
+            if (cr.bottom <= r.top || cr.top >= r.bottom) continue
+            items.add(c to cr)
+        }
+        if (items.isEmpty()) return null
+        items.sortBy { it.second.centerX() }
+        return if (right) {
+            items.filter { it.second.centerX() > r.centerX() }.minByOrNull { it.second.centerX() }?.first
+        } else {
+            items.filter { it.second.centerX() < r.centerX() }.maxByOrNull { it.second.centerX() }?.first
+        }
     }
 
     private fun collectOrdered(root: View, out: MutableList<View>) {

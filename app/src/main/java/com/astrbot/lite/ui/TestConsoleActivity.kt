@@ -317,7 +317,7 @@ class TestConsoleActivity : Activity() {
         tvHeader = TextView(this).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
-            setBackgroundColor(0xFF4C6EF5.toInt())
+            setBackgroundColor(0xFF3F5BF6.toInt()) // 1.7.402：回归主色蓝
             setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         col.addView(tvHeader)
@@ -327,7 +327,7 @@ class TestConsoleActivity : Activity() {
             setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         chatScroll = ScrollView(this).apply {
-            setBackgroundColor(0xFFEDEFF3.toInt())
+            setBackgroundColor(0xFFF4F6FB.toInt()) // 冷调淡灰蓝聊天底
             addView(chatBox)
         }
         col.addView(
@@ -377,6 +377,22 @@ class TestConsoleActivity : Activity() {
         col.addView(actRow)
 
         // 输入区
+        val slashPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(Color.WHITE)
+            elevation = dp(8).toFloat()
+        }
+        val slashList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val slashScroll = ScrollView(this).apply { addView(slashList) }
+        slashPanel.addView(
+            slashScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(200)),
+        )
+        this.slashPanel = slashPanel
+        slashPanelList = slashList
+        col.addView(slashPanel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
@@ -443,11 +459,11 @@ class TestConsoleActivity : Activity() {
                 shape = GradientDrawable.OVAL
                 setColor(
                     if (isUser) {
-                        0xFF0099FF.toInt()
+                        0xFF3F5BF6.toInt() // 用户：主色蓝
                     } else if (isThought) {
-                        0xFF9C27B0.toInt()
+                        0xFF8A94B8.toInt() // 内心思考：雾蓝灰
                     } else {
-                        0xFF7C8DB5.toInt()
+                        0xFF6D8DFF.toInt() // 机器人：浅主色蓝
                     },
                 )
             }
@@ -466,9 +482,9 @@ class TestConsoleActivity : Activity() {
                 if (isUser) {
                     Color.WHITE
                 } else if (isThought) {
-                    0xFF7B1FA2.toInt()
+                    0xFF4A5568.toInt() // 雾蓝灰思考字
                 } else {
-                    0xFF1F2329.toInt()
+                    0xFF121826.toInt()
                 },
             )
             setPadding(dp(10), dp(7), dp(10), dp(7))
@@ -496,13 +512,13 @@ class TestConsoleActivity : Activity() {
                 val selected = quoted === msg
                 holder.background = GradientDrawable().apply {
                     cornerRadius = dp(10).toFloat()
-                    setColor(if (selected) 0xFFE3F0FF.toInt() else Color.WHITE)
+                    setColor(if (selected) 0xFFE9EEFF.toInt() else Color.WHITE)
                     setStroke(
                         dp(2),
                         if (selected) {
-                            0xFF0099FF.toInt()
+                            0xFF3F5BF6.toInt()
                         } else if (focused) {
-                            0xFF4C6EF5.toInt()
+                            0xFF6D8DFF.toInt()
                         } else {
                             0x22000000
                         },
@@ -548,7 +564,7 @@ class TestConsoleActivity : Activity() {
                     TextView(this).apply {
                         text = "▶ 播放语音"
                         textSize = 12f
-                        setTextColor(0xFF1A73E8.toInt())
+                        setTextColor(0xFF3F5BF6.toInt())
                         isFocusable = true
                         setPadding(dp(10), dp(4), dp(10), dp(4))
                         setOnClickListener { playVoice(msg.media!!) }
@@ -561,11 +577,11 @@ class TestConsoleActivity : Activity() {
                 cornerRadius = dp(10).toFloat()
                 setColor(
                     if (isUser) {
-                        0xFF0099FF.toInt()
+                        0xFF3F5BF6.toInt() // 用户气泡：主色蓝
                     } else if (isThought) {
-                        0xFFF3E5F5.toInt()
+                        0xFFF1F4FA.toInt() // 思考气泡：浅雾蓝灰
                     } else {
-                        0xFFFFE0E0.toInt()
+                        0xFFEEF1F7.toInt() // 对方气泡：冷调浅灰蓝
                     },
                 )
             }
@@ -780,7 +796,7 @@ class TestConsoleActivity : Activity() {
                 selectConv(c)
             }
             .setNegativeButton("取消", null)
-            .show()
+            .showFitted(this)
     }
 
     private fun clearContext() {
@@ -894,6 +910,8 @@ class TestConsoleActivity : Activity() {
     // ---------------- "/" 快捷指令菜单（仿 QQ：输入框打 / 即弹出，与 QQ 指令面板同一份数据） ----------------
 
     private var slashMenuShown = false
+    private var slashPanel: LinearLayout? = null
+    private var slashPanelList: LinearLayout? = null
 
     private fun setupSlashMenuWatcher() {
         etMessage.addTextChangedListener(object : TextWatcher {
@@ -904,33 +922,68 @@ class TestConsoleActivity : Activity() {
                 if (t == "/") {
                     if (!slashMenuShown) {
                         slashMenuShown = true
-                        showSlashMenu()
+                        etMessage.post {
+                            if (slashMenuShown && etMessage.text.toString() == "/") showSlashMenu()
+                        }
                     }
                 } else {
-                    slashMenuShown = false
+                    hideSlashMenu()
                 }
             }
         })
     }
 
+    /**
+     * 快捷指令菜单：内嵌在输入框上方的普通 View，不是 Dialog/PopupWindow。
+     * 电脑端软件键盘在弹窗抢焦点后经常收不到按键；内嵌列表全程不改变输入框焦点，
+     * 点选指令后可以继续用屏幕键盘输入。
+     */
     private fun showSlashMenu() {
         val items = try {
             QQPanelSync.panelPairs()
         } catch (_: Exception) {
             emptyList()
         }
-        if (items.isEmpty()) return
-        val labels = items.map { (n, d) -> if (d.isBlank()) n else "$n　$d" }
-        AlertDialog.Builder(this)
-            .setTitle("快捷指令（与 QQ 指令面板一致）")
-            .setItems(labels.toTypedArray()) { _, i ->
-                // 选中后填 /命令 + 尾空格：光标落最后，直接补关键词即可
-                etMessage.setText("/" + items[i].first.trim() + " ")
-                etMessage.setSelection(etMessage.text.length)
-                slashMenuShown = false
-            }
-            .setNegativeButton("取消") { _, _ -> slashMenuShown = false }
-            .show()
+        val panel = slashPanel ?: return
+        val list = slashPanelList ?: return
+        if (items.isEmpty()) {
+            hideSlashMenu()
+            return
+        }
+        list.removeAllViews()
+        for ((name, desc) in items) {
+            list.addView(
+                TextView(this).apply {
+                    text = if (desc.isBlank()) name else "$name　$desc"
+                    textSize = 14f
+                    setTextColor(Color.parseColor("#1A1D26"))
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                    isClickable = true
+                    setOnClickListener {
+                        val cmd = name.trim().trimStart('/')
+                        etMessage.setText("/$cmd ")
+                        etMessage.setSelection(etMessage.text.length)
+                        hideSlashMenu()
+                        etMessage.requestFocus()
+                    }
+                },
+            )
+        }
+        panel.visibility = View.VISIBLE
+    }
+
+    private fun hideSlashMenu() {
+        slashMenuShown = false
+        slashPanel?.visibility = View.GONE
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (slashPanel?.visibility == View.VISIBLE) {
+            hideSlashMenu()
+            return
+        }
+        super.onBackPressed()
     }
 
     // ---------------- 发送 ----------------

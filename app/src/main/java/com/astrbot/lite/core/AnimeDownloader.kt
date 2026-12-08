@@ -166,6 +166,7 @@ object AnimeDownloader {
         val typeId: String, // 源站标识（yy/js/md/ry/hy/zd...）
         val userMark: String, // "t-优质" / "hd" 质量标记
         val eps: List<Pair<String, String>>, // (集名, m3u8 完整直链)
+        val player: String = "", // 第三方解析器前缀（如 qy：https://www.iqiyizyjx.com/?url=）
     )
 
     private const val IY_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -215,6 +216,7 @@ object AnimeDownloader {
                 }
                 if (eps.isEmpty()) continue
                 val mark = o.optString("UserMark", "").let { if (it == "null") "" else it }
+                val player = o.optString("Player", "").trim().let { if (it == "null") "" else it }
                 list.add(
                     IyResult(
                         name = o.optString("Name", "").trim(),
@@ -222,6 +224,7 @@ object AnimeDownloader {
                         typeId = o.optString("TypeId", "").trim(),
                         userMark = mark,
                         eps = eps,
+                        player = player,
                     ),
                 )
             }
@@ -231,6 +234,124 @@ object AnimeDownloader {
             Logs.err("[云播] 搜索异常: ${e.message}")
             emptyList()
         }
+    }
+
+    /** 邦宁云在线播放页：url 支持 m3u8 直链或片名，title 可选 */
+    fun iyPlayerUrl(urlOrName: String, title: String = ""): String {
+        // 播放器用 decodeURI 解析 url，%3A/%2F 等保留字符不会被还原；
+        // 直链必须原样传，否则播放器会去请求 https%3A%2F%2F... 而报网络错误。
+        val u = if (urlOrName.startsWith("http://") || urlOrName.startsWith("https://")) {
+            urlOrName.replace(" ", "%20")
+        } else {
+            try {
+                java.net.URLEncoder.encode(urlOrName, "UTF-8")
+            } catch (_: Exception) {
+                urlOrName
+            }
+        }
+        val t = if (title.isBlank()) {
+            ""
+        } else {
+            "&title=" + try {
+                java.net.URLEncoder.encode(title, "UTF-8")
+            } catch (_: Exception) {
+                title
+            }
+        }
+        return "https://video.isyour.love/player/getplayer?url=$u$t"
+    }
+
+    /** 体检用短超时客户端：选集时不让坏源把消息线程拖住 */
+    private val healthHttp = http.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * 播放源体检：true=看起来可播（或无法判断），false=确定是预览图/非 HLS/拦截页。
+     * 实测部分源（如 qy）的 m3u8 分片实际是 JPEG 预览图，邦宁云播放器会报“格式不支持”。
+     */
+    fun iyPlayable(url: String): Boolean {
+        return try {
+            var current = url
+            repeat(2) {
+                val body = healthText(current) ?: return true
+                val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+                if (lines.isEmpty() || !lines[0].startsWith("#EXTM3U")) return false
+                val first = lines.firstOrNull { !it.startsWith("#") } ?: return false
+                val resolved = resolveUrl(current, first)
+                if (first.contains(".m3u8", ignoreCase = true)) {
+                    current = resolved
+                    return@repeat
+                }
+                // 分片直接是 .jpeg/.png 等图片：整条流是预览图轮播，必然播不了
+                if (looksLikeImageUrl(resolved)) return false
+                val probe = healthHead(resolved, 16) ?: return true
+                if (probe.contentType.startsWith("image/", ignoreCase = true)) return false
+                val head = probe.bytes ?: return true
+                if (head.size >= 2 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte()) return false
+                if (head.size >= 4 &&
+                    head[0] == 0x89.toByte() &&
+                    head[1] == 0x50.toByte() &&
+                    head[2] == 0x4E.toByte() &&
+                    head[3] == 0x47.toByte()
+                ) {
+                    return false
+                }
+                if (String(head, Charsets.UTF_8).trimStart().startsWith("<")) return false
+                return true
+            }
+            true
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun resolveUrl(base: String, ref: String): String = try {
+        java.net.URI(base).resolve(ref).toString()
+    } catch (_: Exception) {
+        ref
+    }
+
+    private val IMAGE_EXTS = arrayOf(".jpeg", ".jpg", ".png", ".webp", ".gif", ".bmp", ".avif")
+
+    private fun looksLikeImageUrl(url: String): Boolean {
+        val path = url.substringBefore('?').substringBefore('#').lowercase()
+        return IMAGE_EXTS.any { path.endsWith(it) }
+    }
+
+    private class HeadProbe(val bytes: ByteArray?, val contentType: String)
+
+    private fun healthText(url: String): String? = try {
+        val req = Request.Builder().url(url).header("User-Agent", UA).build()
+        healthHttp.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) null else r.body?.string()
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun healthHead(url: String, n: Int): HeadProbe? = try {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", UA)
+            .header("Range", "bytes=0-${n - 1}")
+            .build()
+        healthHttp.newCall(req).execute().use { r ->
+            if (!r.isSuccessful) {
+                null
+            } else {
+                val bytes = try {
+                    r.body?.source()?.readByteArray(n.toLong())
+                } catch (_: Exception) {
+                    null
+                }
+                HeadProbe(bytes, r.header("Content-Type") ?: "")
+            }
+        }
+    } catch (_: Exception) {
+        null
     }
 
     /**

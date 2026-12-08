@@ -96,6 +96,17 @@ class QqBotClient(
         .build()
 
     @Volatile private var running = false
+
+    /** 1.7.299：是否真正完成网关鉴权（READY）。账号页“在线”以此为准——
+     *  旧版只看引擎线程 running，导致 AppID=111 这种无效凭证也显示“在线”。 */
+    @Volatile private var online = false
+
+    /** 最近一次连接/鉴权失败原因（账号页与日志展示用） */
+    @Volatile private var lastError = ""
+
+    fun isOnline(): Boolean = online
+    fun lastErrorText(): String = lastError
+
     private var ws: WebSocket? = null
 
     @Volatile private var accessToken: String? = null
@@ -146,6 +157,7 @@ class QqBotClient(
 
     fun stop() {
         running = false
+        online = false
         ws?.close(1000, "stop")
         ws = null
         heartbeatThread?.interrupt()
@@ -169,7 +181,9 @@ class QqBotClient(
     private fun connectLoop() {
         var backoff = 1500L
         while (running) {
+            var authFailed = false
             try {
+                online = false
                 val token = getToken()
                 val env = if (Config.qqEnv == "sandbox") "沙箱" else "正式"
                 restBase = restBaseFor()
@@ -178,16 +192,29 @@ class QqBotClient(
                 listener.onStatus("正在连接网关（$env 环境）：$url")
                 connectOnce(url, token)
             } catch (e: Exception) {
-                listener.onStatus("连接异常: ${e.message}")
+                val msg = e.message.orEmpty()
+                authFailed = msg.contains("10004") ||
+                    msg.contains("机器人不存在") ||
+                    msg.contains("access_token") ||
+                    msg.contains("appId") ||
+                    msg.contains("凭证")
+                lastError = if (authFailed) {
+                    "凭证无效：${msg.take(120)}"
+                } else {
+                    msg.take(120).ifBlank { "连接失败" }
+                }
+                listener.onStatus("连接异常: $lastError")
             }
             if (!running) break
             try {
-                Thread.sleep(backoff)
+                // 凭证错误重试无意义且刷屏：放慢到 60s 再试一次（用户改好配置后仍能自动恢复）
+                Thread.sleep(if (authFailed) 60_000L else backoff)
             } catch (_: InterruptedException) {
                 break
             }
             backoff = minOf(backoff * 2, 15000L)
         }
+        online = false
     }
 
     private fun connectOnce(url: String, token: String) {
@@ -210,12 +237,16 @@ class QqBotClient(
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (ws === webSocket) ws = null
+                    online = false
+                    lastError = "连接已关闭（$code $reason）"
                     listener.onStatus("连接已关闭（$code $reason）")
                     latch.countDown()
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     if (ws === webSocket) ws = null
+                    online = false
+                    lastError = t.message?.take(120) ?: "连接断开"
                     listener.onStatus("连接断开: ${t.message}")
                     latch.countDown()
                 }
@@ -229,6 +260,10 @@ class QqBotClient(
     }
 
     // ---------------- Token / 网关 ----------------
+
+    /** 凭证类错误（AppID/Secret 无效）：不再尝试备用地址，直接上报，避免被 404 覆盖成模糊错误。 */
+    private class AuthException(message: String) : Exception(message)
+
     private fun getToken(): String {
         val now = System.currentTimeMillis() / 1000
         if (!accessToken.isNullOrEmpty() && now < tokenExpireAt - 60) return accessToken!!
@@ -258,10 +293,20 @@ class QqBotClient(
                         return token
                     }
                     Logs.debug("[Token] 响应缺少 access_token: ${text.take(200)}")
+                    // 1.7.299：10004 = 机器人不存在（AppID/Secret 无效）。这是凭证错误，
+                    // 继续试备用地址只会拿到 404「不支持的调用」把真实原因覆盖掉。
+                    if (text.contains("10004") || text.contains("机器人不存在")) {
+                        throw AuthException("机器人不存在（AppID/AppSecret 无效，code=10004）")
+                    }
                     throw Exception("返回缺少 access_token: ${text.take(200)}")
                 }
                 Logs.debug("[Token] 失败 HTTP ${resp.code}：${text.take(200)}")
+                if (resp.code == 401 || resp.code == 403) {
+                    throw AuthException("鉴权失败 HTTP ${resp.code}（检查 AppID/AppSecret）")
+                }
                 lastErr = Exception("HTTP ${resp.code}: ${text.take(200)}")
+            } catch (e: AuthException) {
+                throw e
             } catch (e: Exception) {
                 lastErr = e
             }
@@ -917,9 +962,15 @@ class QqBotClient(
                         useAccessTokenIdentify = true
                         invalidCount = 0
                         readyAt = System.currentTimeMillis()
+                        online = true
+                        lastError = ""
                         listener.onStatus("✅ 鉴权成功，已连接：$name")
                     }
-                    "RESUMED" -> listener.onStatus("连接已恢复")
+                    "RESUMED" -> {
+                        online = true
+                        lastError = ""
+                        listener.onStatus("连接已恢复")
+                    }
                     "C2C_MESSAGE_CREATE" -> parseC2C(p.optJSONObject("d"))?.let {
                         listener.onMessage(it)
                     }
@@ -942,6 +993,8 @@ class QqBotClient(
                 val d = p.optJSONObject("d")
                 val code = d?.optInt("code", -1) ?: -1
                 val msg = d?.optString("message", "").orEmpty()
+                online = false
+                lastError = "会话无效（$code $msg）"
                 listener.onStatus("会话无效，错误码 $code $msg")
                 invalidCount++
                 if (invalidCount % 2 == 0) {

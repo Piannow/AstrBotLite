@@ -36,6 +36,9 @@ object AiPool {
     private val submitPool: ExecutorService = Executors.newCachedThreadPool()
     private var dir: File? = null
 
+    /** ai_pool.json 是否存在：存在但 entries 为空=用户把模型都删了，此时不能再回退旧 Config */
+    private var poolFileExists = false
+
     private val FEATURE_PLUGINS: Map<String, List<String>> = mapOf(
         "image" to listOf("text2image", "imageengine", "image2image"),
         "video" to listOf("videogen"),
@@ -81,8 +84,22 @@ object AiPool {
         d.mkdirs()
         dir = d
         load()
+        // 用户已把供应商全部删除（池文件存在但为空）：清掉旧单模型配置，避免账号页/聊天继续沿用已删除的模型
+        if (entries.isEmpty() && poolFileExists) clearChatConfig()
         migratePluginConfigs()
         syncMediaPluginConfigs()
+        // 有供应商但没有显式默认（旧数据/删默认后的残留）：自动把第一个可用条目设为默认，
+        // 保证模型页的「默认」标记与实际使用一致
+        if (assign["chat"].isNullOrBlank()) {
+            val next = entries.firstOrNull { !isImageModel(it) && isChatReady(it) }
+            if (next != null) {
+                assign["chat"] = next.id
+                save()
+                Logs.info("[模型] 未设置默认供应商，已自动选用「${next.name}」")
+            }
+        }
+        // 池是模型配置的事实源：启动时把生效的对话条目镜像到 Config，保证旧路径/向导/测试一致
+        entryFor("chat")?.let { mirrorChatToConfig(it) }
     }
 
     private fun migratePluginConfigs() {
@@ -129,11 +146,48 @@ object AiPool {
 
     fun get(id: String): AiPoolEntry? = entries.find { it.id == id }
 
+    /** 供应商下全部模型：默认模型在前，去重保序（旧条目 models 为空时只显示 model） */
+    fun modelsOf(entry: AiPoolEntry): List<String> {
+        val out = LinkedHashSet<String>()
+        if (entry.model.isNotBlank()) out.add(entry.model.trim())
+        for (m in entry.models) {
+            val t = m.trim()
+            if (t.isNotEmpty()) out.add(t)
+        }
+        return out.toList()
+    }
+
+    /** 实际可用的模型：优先已选中的 model，没选则用模型列表第一个；都没有返回空 */
+    fun defaultModelOf(entry: AiPoolEntry): String {
+        val m = entry.model.trim()
+        if (m.isNotEmpty()) return m
+        return entry.models.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    }
+
+    private fun isChatReady(e: AiPoolEntry): Boolean = e.baseUrl.isNotBlank() && e.apiKey.isNotBlank() && defaultModelOf(e).isNotBlank()
+
+    /** 修正全局默认：当前默认不完整时自动换成第一个可用供应商；没有则清空默认 */
+    fun ensureChatDefault() {
+        val cur = get(assign["chat"] ?: "")
+        if (cur == null || !isChatReady(cur)) {
+            assign["chat"] = ""
+            val next = entries.firstOrNull { !isImageModel(it) && isChatReady(it) }
+            if (next != null) {
+                assign["chat"] = next.id
+                Logs.info("[模型] 默认供应商不可用，已切换到「${next.name}」")
+            }
+            save()
+        }
+        if (entries.isEmpty()) clearChatConfig()
+        entryFor("chat")?.let { mirrorChatToConfig(it) }
+    }
+
     fun add(entry: AiPoolEntry) {
         entries.removeAll { it.id == entry.id }
         entries.add(entry)
         save()
         syncMediaPluginConfigs()
+        ensureChatDefault()
     }
 
     fun remove(id: String) {
@@ -141,8 +195,20 @@ object AiPool {
         for (k in assign.keys.toList()) {
             if (assign[k] == id) assign[k] = ""
         }
+        // 默认供应商被删（或此前是隐式回退）→ 自动把剩下的第一个可用（非生图）供应商提升为默认，
+        // 避免出现“实际在用第一个条目，但界面没有默认标记”的不一致
+        if (assign["chat"].isNullOrBlank()) {
+            val next = entries.firstOrNull { !isImageModel(it) && isChatReady(it) }
+            if (next != null) {
+                assign["chat"] = next.id
+                Logs.info("[模型] 默认供应商已删除，自动切换到「${next.name}」")
+            }
+        }
         save()
         syncMediaPluginConfigs()
+        if (entries.isEmpty()) clearChatConfig()
+        // 无论显式默认还是回退默认，都把实际生效的条目镜像回 Config
+        entryFor("chat")?.let { mirrorChatToConfig(it) }
     }
 
     fun assignedId(feature: String): String = assign[feature] ?: ""
@@ -153,6 +219,94 @@ object AiPool {
         }
         save()
         syncMediaPluginConfigs()
+    }
+
+    // ---------------- 模型页 / 账号级模型选择 ----------------
+
+    /** 当前生效的对话供应商（assign["chat"] 优先，否则第一个非生图条目） */
+    fun effectiveChatEntry(): AiPoolEntry? = entryFor("chat")
+
+    /**
+     * 账号选用的供应商：账号指定了有效条目就用它（模型按账号选择覆盖），
+     * 否则回退全局默认。供应商被删除/不完整时回退，不阻塞聊天。
+     */
+    fun chatEntryForAccount(accountId: String): AiPoolEntry? {
+        if (accountId.isNotBlank()) {
+            val acc = AccountManager.get(accountId)
+            val id = acc?.chatEntryId.orEmpty()
+            if (id.isNotBlank()) {
+                val e = get(id)
+                if (e != null && isChatReady(e)) {
+                    val model = acc?.chatModel.orEmpty().trim().ifBlank { defaultModelOf(e) }
+                    if (model.isNotBlank()) return e.copy(model = model)
+                } else if (e == null) {
+                    Logs.warn("[模型] 账号「${acc?.name ?: accountId}」选用的供应商已删除，回退默认")
+                }
+            }
+        }
+        return entryFor("chat")
+    }
+
+    /** 把供应商条目设为全局默认对话模型，并镜像到 Config（旧路径/向导/测试一致） */
+    fun setDefaultModel(entryId: String, model: String): Boolean {
+        val idx = entries.indexOfFirst { it.id == entryId }
+        if (idx < 0) return false
+        val cur = entries[idx]
+        val m = model.trim().ifBlank { cur.model.trim() }
+        if (cur.baseUrl.isBlank() || cur.apiKey.isBlank() || m.isBlank()) return false
+        val updated = cur.copy(
+            model = m,
+            models = (cur.models + m).map { it.trim() }.filter { it.isNotBlank() }.distinct(),
+        )
+        entries[idx] = updated
+        assign["chat"] = entryId
+        save()
+        mirrorChatToConfig(updated)
+        Logs.info("[模型] 全局默认 → ${updated.name} / $m")
+        return true
+    }
+
+    /** 设为全局默认（使用该供应商当前选中模型；没选则用模型列表第一个） */
+    fun setChatDefault(entryId: String): Boolean {
+        val e = get(entryId) ?: return false
+        return setDefaultModel(entryId, defaultModelOf(e))
+    }
+
+    /** 用当前 Config 里的单模型配置生成第一个供应商（模型页空态导入用） */
+    fun importFromConfig(): AiPoolEntry? {
+        if (!Config.isAiConfigured()) return null
+        val model = Config.aiModel.trim()
+        val e = AiPoolEntry(
+            id = "provider_" + System.currentTimeMillis(),
+            name = "默认供应商",
+            baseUrl = Config.aiBaseUrl.trim(),
+            apiKey = Config.aiApiKey.trim(),
+            model = model,
+            models = listOf(model),
+        )
+        entries.add(e)
+        assign["chat"] = e.id
+        save()
+        mirrorChatToConfig(e)
+        Logs.info("[模型] 已从当前 AI 配置导入供应商「${e.name}」")
+        return e
+    }
+
+    private fun mirrorChatToConfig(e: AiPoolEntry) {
+        val model = defaultModelOf(e)
+        if (e.baseUrl.isBlank() || e.apiKey.isBlank() || model.isBlank()) return
+        Config.aiBaseUrl = e.baseUrl
+        Config.aiApiKey = e.apiKey
+        Config.aiModel = model
+        Config.aiProvider = Config.PROVIDER_CUSTOM
+    }
+
+    /** 池里一个供应商都没有：清掉旧单模型配置，避免聊天回退到已删除的模型 */
+    private fun clearChatConfig() {
+        Config.aiBaseUrl = ""
+        Config.aiApiKey = ""
+        Config.aiModel = ""
+        Config.aiProvider = Config.PROVIDER_CUSTOM
     }
 
     fun getFeaturePlugins(): Map<String, List<String>> = FEATURE_PLUGINS
@@ -225,7 +379,7 @@ object AiPool {
                                 when (f.key) {
                                     "baseUrl" -> f.copy(value = entry.baseUrl)
                                     "apiKey" -> f.copy(value = entry.apiKey)
-                                    "model" -> f.copy(value = entry.model)
+                                    "model" -> f.copy(value = defaultModelOf(entry))
                                     else -> f
                                 }
                             }
@@ -251,15 +405,11 @@ object AiPool {
     fun chatConfigured(feature: String): Boolean {
         if (!Config.aiPoolEnabled) return Config.isAiConfigured()
         val e = get(assign[feature] ?: "") ?: entries.firstOrNull()
-        if (e != null) {
-            return !e.baseUrl.isBlank() && !e.apiKey.isBlank() && !e.model.isBlank()
-        }
+        if (e != null) return isChatReady(e)
         return Config.isAiConfigured()
     }
 
-    fun usable(): Boolean = entries.any { e ->
-        !e.baseUrl.isBlank() && !e.apiKey.isBlank() && !e.model.isBlank()
-    }
+    fun usable(): Boolean = entries.any { isChatReady(it) }
 
     fun readyOrWarn(source: String, feature: String): Boolean {
         if (chatConfigured(feature)) return true
@@ -272,9 +422,10 @@ object AiPool {
     private fun entryFor(feature: String): AiPoolEntry? {
         if (!Config.aiPoolEnabled) return null
         val e = get(assignedId(feature))
-        if (e != null) return e
-        // 1.7.230: 回落时跳过疑似生图模型，防止生图模型被误用于聊天
-        return entries.firstOrNull { !isImageModel(it) }
+        if (e != null && isChatReady(e)) return e.copy(model = defaultModelOf(e))
+        // 1.7.230: 回落时跳过疑似生图模型；同时跳过还没添加模型的半成品供应商
+        return entries.firstOrNull { !isImageModel(it) && isChatReady(it) }
+            ?.let { e -> e.copy(model = defaultModelOf(e)) }
     }
 
     fun chatFor(feature: String, msgs: List<ChatMsg>): String {
@@ -282,12 +433,59 @@ object AiPool {
         return entry?.let { chatWithEntry(it, msgs) } ?: ChatEngine.chat(msgs)
     }
 
-    fun submit(feature: String, msgs: List<ChatMsg>, timeoutMs: Long = 30000): String? {
-        val future = submitPool.submit(
-            Callable {
-                chatFor(feature, msgs)
-            },
-        )
+    /** 账号级主对话：账号选模型优先，未选择跟随全局默认 */
+    fun chatForAccount(accountId: String, msgs: List<ChatMsg>): String {
+        val entry = chatEntryForAccount(accountId)
+        return entry?.let { chatWithEntry(it, msgs) } ?: ChatEngine.chat(msgs)
+    }
+
+    /** 原生工具调用：与 chatFor 相同的条目选择/回退逻辑 */
+    fun chatWithTools(feature: String, msgs: List<ChatMsg>, toolsJson: String?): ChatEngine.ToolChatResult {
+        val entry = entryFor(feature) ?: return ChatEngine.chatWithTools(msgs, toolsJson)
+        return chatWithToolsEntry(entry, msgs, toolsJson)
+    }
+
+    /** 账号级原生工具调用（联网 Agent 用） */
+    fun chatWithToolsForAccount(
+        accountId: String,
+        msgs: List<ChatMsg>,
+        toolsJson: String?,
+    ): ChatEngine.ToolChatResult {
+        val entry = chatEntryForAccount(accountId) ?: return ChatEngine.chatWithTools(msgs, toolsJson)
+        return chatWithToolsEntry(entry, msgs, toolsJson)
+    }
+
+    private fun chatWithToolsEntry(
+        entry: AiPoolEntry,
+        msgs: List<ChatMsg>,
+        toolsJson: String?,
+    ): ChatEngine.ToolChatResult {
+        val model = defaultModelOf(entry)
+        if (model.isBlank()) return ChatEngine.chatWithTools(msgs, toolsJson)
+        return try {
+            ChatEngine.chatWithToolsWith(entry.baseUrl, entry.apiKey, model, msgs, toolsJson)
+        } catch (e: Exception) {
+            Logs.warn("[AI池] ${entry.name} 工具调用失败：${e.message}，尝试回退模型")
+            val fb = entry.fallbackModel.trim()
+            if (fb.isNotBlank()) {
+                try {
+                    return ChatEngine.chatWithToolsWith(entry.baseUrl, entry.apiKey, fb, msgs, toolsJson)
+                } catch (e3: Exception) {
+                    Logs.warn("[AI池] 回退模型也失败：${e3.message}，使用默认配置")
+                    return ChatEngine.chatWithTools(msgs, toolsJson)
+                }
+            }
+            ChatEngine.chatWithTools(msgs, toolsJson)
+        }
+    }
+
+    fun submit(feature: String, msgs: List<ChatMsg>, timeoutMs: Long = 30000): String? = submitChat(timeoutMs) { chatFor(feature, msgs) }
+
+    /** 账号级技能改写等后台调用 */
+    fun submitForAccount(accountId: String, msgs: List<ChatMsg>, timeoutMs: Long = 30000): String? = submitChat(timeoutMs) { chatForAccount(accountId, msgs) }
+
+    private fun submitChat(timeoutMs: Long, run: () -> String): String? {
+        val future = submitPool.submit(Callable { run() })
         return try {
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (e: Exception) {
@@ -303,11 +501,12 @@ object AiPool {
         val o = JSONObject()
         try {
             val e = entryFor("chat")
-            if (e != null && !e.baseUrl.isBlank() && !e.model.isBlank()) {
+            val model = e?.let { defaultModelOf(it) }.orEmpty()
+            if (e != null && !e.baseUrl.isBlank() && model.isNotBlank()) {
                 o.put("enabled", true)
                 o.put("baseUrl", e.baseUrl)
                 o.put("apiKey", e.apiKey)
-                o.put("model", e.model)
+                o.put("model", model)
                 return o
             }
             if (Config.isAiConfigured()) {
@@ -323,8 +522,10 @@ object AiPool {
     }
 
     fun chatWithEntry(entry: AiPoolEntry, msgs: List<ChatMsg>): String {
+        val model = defaultModelOf(entry)
+        if (model.isBlank()) return ChatEngine.chat(msgs)
         return try {
-            ChatEngine.chatWith(entry.baseUrl, entry.apiKey, entry.model, msgs)
+            ChatEngine.chatWith(entry.baseUrl, entry.apiKey, model, msgs)
         } catch (e: Exception) {
             Logs.warn("[AI池] " + entry.name + " 主模型失败：" + e.message + "，尝试回退模型")
             val fb = entry.fallbackModel.trim().toString()
@@ -344,6 +545,7 @@ object AiPool {
         val d = dir ?: return
         val f = File(d, FILE)
         if (!f.exists()) return
+        poolFileExists = true
         try {
             val obj = JSONObject(f.readText())
             val arr = obj.optJSONArray("entries") ?: JSONArray()
@@ -457,6 +659,7 @@ object AiPool {
             try {
                 syncMediaPluginConfigs()
             } catch (_: Exception) {}
+            entryFor("chat")?.let { mirrorChatToConfig(it) }
             Logs.info("[AI池] 已恢复：" + entries.size + " 条，" + assign.size + " 个分配，补全 id " + fixedId + "，清理虚空 " + clearedAssign)
         } catch (e: Exception) {
             Logs.err("[AI池] 恢复失败: " + e.message)

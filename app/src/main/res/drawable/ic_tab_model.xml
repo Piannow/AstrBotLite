@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 模型页签：芯片（方框 + 四边引脚） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:pathData="M8.6,8.6 h6.8 v6.8 h-6.8 z"
+        android:strokeColor="#6E7787"
+        android:strokeWidth="1.8"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M12,8.6 V5.6 M12,15.4 V18.4 M8.6,12 H5.6 M15.4,12 H18.4"
+        android:strokeColor="#6E7787"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+</vector>

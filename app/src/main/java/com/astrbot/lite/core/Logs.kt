@@ -26,6 +26,12 @@ object Logs {
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private var file: File? = null
 
+    /**
+     * 1.7.299：日志镜像到 App 外部目录（Android/data/com.astrbot.lite/files/logs/run.log）。
+     * 该路径无需 root 即可用 adb pull 读取，用于定位“下载失败/插件导入失败”这类只能看 App 内日志的问题。
+     */
+    private var extFile: File? = null
+
     private const val MAX_LINES = 2000
     private const val MAX_CHARS = 240_000
     private const val MAX_LINE_CHARS = 2000
@@ -36,6 +42,12 @@ object Logs {
     fun init(ctx: Context) {
         val dir = File(ctx.filesDir, "logs").apply { mkdirs() }
         file = File(dir, "run.log")
+        // 外部镜像：adb 可直接读取（App 私有目录在非 root 真机上拿不到）
+        try {
+            extFile = File(File(ctx.getExternalFilesDir(null), "logs").apply { mkdirs() }, "run.log")
+        } catch (_: Exception) {
+            extFile = null
+        }
         try {
             if (file?.exists() == true) {
                 val loaded = mutableListOf<LogLine>()
@@ -83,17 +95,18 @@ object Logs {
     }
 
     private fun persist(level: String, text: String, time: Long) {
-        try {
-            file?.appendText(
-                JSONObject()
-                    .put("level", level)
-                    .put("text", text)
-                    .put("time", time)
-                    .toString() + "\n",
-            )
-        } catch (_: Exception) {
+        val line = JSONObject()
+            .put("level", level)
+            .put("text", text)
+            .put("time", time)
+            .toString() + "\n"
+        for (f in listOf(file, extFile)) {
+            try {
+                f?.appendText(line)
+            } catch (_: Exception) {
+            }
+            trimLogFileIfLarge(f)
         }
-        trimLogFileIfLarge()
     }
 
     fun info(text: String) = add("INFO", text)
@@ -104,8 +117,8 @@ object Logs {
     fun debug(text: String) = add("DEBUG", text)
 
     /** 日志文件超阈值时砍掉最旧的一半（只读尾部字节，避免整份重写） */
-    private fun trimLogFileIfLarge() {
-        val f = file ?: return
+    private fun trimLogFileIfLarge(f: File?) {
+        f ?: return
         try {
             if (!f.exists() || f.length() <= MAX_FILE_BYTES) return
             val keep = (MAX_FILE_BYTES / 2).toInt()
@@ -161,9 +174,11 @@ object Logs {
             lines.clear()
             chars = 0
         }
-        try {
-            file?.writeText("")
-        } catch (_: Exception) {
+        for (f in listOf(file, extFile)) {
+            try {
+                f?.writeText("")
+            } catch (_: Exception) {
+            }
         }
     }
 }

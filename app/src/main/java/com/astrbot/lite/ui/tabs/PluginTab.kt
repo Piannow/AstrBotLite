@@ -22,6 +22,7 @@ import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.astrbot.lite.R
@@ -31,6 +32,7 @@ import com.astrbot.lite.core.BotEngine
 import com.astrbot.lite.core.Config
 import com.astrbot.lite.core.InstallProgress
 import com.astrbot.lite.core.KnowledgeBase
+import com.astrbot.lite.core.LlmSkill
 import com.astrbot.lite.core.Logs
 import com.astrbot.lite.core.Netdisk
 import com.astrbot.lite.core.PersonaManager
@@ -42,11 +44,13 @@ import com.astrbot.lite.core.PythonRuntime
 import com.astrbot.lite.core.TRIGGER_NAMES
 import com.astrbot.lite.service.BotService
 import com.astrbot.lite.ui.DpadFocus
+import com.astrbot.lite.ui.FileBrowserActivity
 import com.astrbot.lite.ui.InstallPanel
 import com.astrbot.lite.ui.NetdiskLoginActivity
 import com.astrbot.lite.ui.PluginWebUiActivity
 import com.astrbot.lite.ui.TestConsoleActivity
 import com.astrbot.lite.ui.WizardActivity
+import org.json.JSONArray
 import java.util.Locale
 
 /**
@@ -58,6 +62,11 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
 
     private val handler = Handler(Looper.getMainLooper())
     private val reqImportPick = 3002
+
+    /** 配置页路径/文件选择：requestCode → 目标输入框 */
+    private data class PathPick(val et: EditText, val fileList: Boolean, val dirOnly: Boolean)
+    private val pathPicks = HashMap<Int, PathPick>()
+    private var nextPathPick = 3100
 
     var onAccountChanged: (() -> Unit)? = null
 
@@ -108,6 +117,8 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
     // ---------- 账号卡 ----------
     private var tvAccountTag: TextView? = null
     private var accountCardHost: LinearLayout? = null
+    private var mainRow: LinearLayout? = null
+    private var leftCol: LinearLayout? = null
 
     // ---------- 三个面板 ----------
     private var paneLite: LinearLayout? = null
@@ -158,42 +169,36 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         topRow.addView(tvAccountTag)
         updateTopTag()
 
-        // 已安装（左：卡片 + 批量栏；右：账号卡）
-        val mainRow = LinearLayout(context).apply {
-            orientation = HORIZONTAL
+        // 已安装（左：卡片 + 批量栏；右：账号卡）；窄屏改为上下排列
+        val row = LinearLayout(context).apply {
             setPadding(0, dp(12), 0, 0)
         }
+        mainRow = row
         addView(
-            mainRow,
+            row,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f,
             ),
         )
-        val leftCol = LinearLayout(context).apply { orientation = VERTICAL }
-        mainRow.addView(
-            leftCol,
+        val left = LinearLayout(context).apply { orientation = VERTICAL }
+        leftCol = left
+        row.addView(
+            left,
             LinearLayout.LayoutParams(
                 0,
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 1f,
             ),
         )
-        buildInstalledSection(leftCol)
+        buildInstalledSection(left)
 
         accountCardHost = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(dp(8), 0, 0, 0)
         }
-        mainRow.addView(
-            accountCardHost!!,
-            LinearLayout.LayoutParams(
-                dp(180),
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            ),
-        )
-        refreshAccountCard()
+        row.addView(accountCardHost!!)
+        applyMainRowLayout()
 
         // 子 Tab
         val subTabs = LinearLayout(context).apply {
@@ -351,6 +356,57 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         setOnClickListener { onclick() }
     }
 
+    /** 配置项是否按路径选择器渲染（兼容已安装插件里旧的 string 类型目录字段） */
+    private fun isPathField(f: PluginConfigField): Boolean {
+        if (f.type == "path") return true
+        if (f.type != "string" && f.type != "text") return false
+        val h = (f.key + " " + f.label).lowercase()
+        return listOf("目录", "文件夹", "路径", "dir", "folder", "path").any { h.contains(it) }
+    }
+
+    /** 配置页选择文件/目录：结果回填到对应输入框 */
+    private fun startPathPick(et: EditText, fileList: Boolean, dirOnly: Boolean, fileTypes: List<String>) {
+        val code = nextPathPick++
+        if (nextPathPick > 3299) nextPathPick = 3100
+        pathPicks[code] = PathPick(et, fileList, dirOnly)
+        val ext = fileTypes.joinToString(",") { "." + it.trim().removePrefix(".").lowercase() }
+        val i = Intent(act, FileBrowserActivity::class.java).apply {
+            putExtra("pick_dir", dirOnly)
+            if (ext.isNotBlank()) putExtra("ext", ext)
+        }
+        act.startActivityForResult(i, code)
+    }
+
+    /** file 字段值统一成 JSON 数组字符串（兼容旧的纯路径/单文件值） */
+    private fun normalizeFileList(v: String): String {
+        val t = v.trim()
+        if (t.startsWith("[")) {
+            return try {
+                JSONArray(t).toString()
+            } catch (_: Exception) {
+                "[]"
+            }
+        }
+        if (t.isBlank() || t == "null") return "[]"
+        return JSONArray().put(t).toString()
+    }
+
+    private fun appendFileList(et: EditText, paths: List<String>) {
+        if (paths.isEmpty()) return
+        val arr = try {
+            JSONArray(normalizeFileList(et.text.toString()))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+        val merged = LinkedHashSet<String>()
+        for (i in 0 until arr.length()) {
+            val p = arr.optString(i).trim()
+            if (p.isNotBlank()) merged.add(p)
+        }
+        for (p in paths) if (p.isNotBlank()) merged.add(p)
+        et.setText(JSONArray(merged.toList()).toString())
+    }
+
     private fun enterSelectMode() {
         selecting = true
         selectedIds.clear()
@@ -445,7 +501,18 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         if (PythonRuntime.pythonPluginWebRoot(p.id) != null) {
             actions.add("Web 界面" to { PluginWebUiActivity.openWebUi(act, p.id, p.name) })
         }
-        if (p.id != "help") {
+        // AstrBot 插件：有 hook / skill 时与「Web 界面」同地位展示
+        if (p.type == "python" || PythonRuntime.hasPlugin(p.id)) {
+            val hooks = PluginManager.hooksOf(p.id)
+            if (hooks.isNotEmpty()) {
+                actions.add("Hook" to { showHooksDialog(p, hooks) })
+            }
+            val skills = PluginManager.skillsOf(p.id)
+            if (skills.isNotEmpty()) {
+                actions.add("Skill" to { showSkillsDialog(p, skills) })
+            }
+        }
+        if (p.id != "help" && p.type != "python" && !PythonRuntime.hasPlugin(p.id)) {
             actions.add("触发方式" to { showTriggerDialog(p) })
         }
         actions.add("文档" to { showPluginDoc(p) })
@@ -497,6 +564,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             .setView(layout)
             .setCancelable(false)
             .create()
+        com.astrbot.lite.ui.ScreenUtil.fitDialog(dlg, context)
         dlg.show()
         Thread({
             try {
@@ -524,8 +592,10 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         val host = accountCardHost ?: return
         host.removeAllViews()
         val acc = AccountManager.active()
+        val narrow = com.astrbot.lite.ui.ScreenUtil.isNarrow(context)
         val card = LinearLayout(context).apply {
-            orientation = VERTICAL
+            orientation = if (narrow) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            gravity = if (narrow) android.view.Gravity.CENTER_VERTICAL else android.view.Gravity.NO_GRAVITY
             setPadding(dp(10), dp(10), dp(10), dp(10))
             background = GradientDrawable().apply {
                 setColor(color(R.color.card))
@@ -545,39 +615,74 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
-        card.addView(
-            TextView(context).apply {
-                text = acc?.name ?: "未配置账号"
-                textSize = 15f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setTextColor(color(R.color.textMain))
-                setPadding(0, 0, 0, dp(6))
-            },
-        )
-        if (acc != null) {
-            val online = try {
-                BotService.engines()[acc.id]?.isRunning == true
-            } catch (_: Throwable) {
-                false
-            }
-            card.addView(kvRow("环境", if (acc.env == "sandbox") "沙箱" else "正式"))
-            card.addView(kvRowStatus("在线", online))
-            val persona = try {
-                PersonaManager.active().name
-            } catch (_: Throwable) {
-                "—"
-            }
-            card.addView(kvRow("人设卡", persona))
-            card.addView(kvRow("插件数", installed.size.toString()))
+        val nameTv = TextView(context).apply {
+            text = acc?.name ?: "未配置账号"
+            textSize = if (narrow) 13f else 15f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setTextColor(color(R.color.textMain))
+            setPadding(0, 0, dp(6), 0)
         }
-        card.addView(
-            TextView(context).apply {
-                text = "点击管理账号"
-                textSize = 10f
-                setTextColor(color(R.color.textSub))
-                setPadding(0, dp(6), 0, 0)
-            },
-        )
+        if (narrow) {
+            card.addView(
+                nameTv,
+                LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f,
+                ),
+            )
+            if (acc != null) {
+                card.addView(
+                    TextView(context).apply {
+                        text = "插件数 ${installed.size}"
+                        textSize = 11f
+                        setTextColor(color(R.color.textSub))
+                        setPadding(0, 0, dp(6), 0)
+                    },
+                )
+            }
+            card.addView(
+                TextView(context).apply {
+                    text = "点击管理"
+                    textSize = 10f
+                    setTextColor(color(R.color.textSub))
+                },
+            )
+        } else {
+            card.addView(
+                nameTv,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            if (acc != null) {
+                val eng = try {
+                    BotService.engines()[acc.id]
+                } catch (_: Throwable) {
+                    null
+                }
+                val online = eng?.isOnline == true
+                val connecting = !online && eng?.isRunning == true && eng.lastErrorDetail.isBlank()
+                card.addView(kvRow("环境", if (acc.env == "sandbox") "沙箱" else "正式"))
+                card.addView(kvRowStatus("在线", online, connecting))
+                val persona = try {
+                    PersonaManager.active().name
+                } catch (_: Throwable) {
+                    "—"
+                }
+                card.addView(kvRow("人设卡", persona))
+                card.addView(kvRow("插件数", installed.size.toString()))
+            }
+            card.addView(
+                TextView(context).apply {
+                    text = "点击管理账号"
+                    textSize = 10f
+                    setTextColor(color(R.color.textSub))
+                    setPadding(0, dp(6), 0, 0)
+                },
+            )
+        }
         post { DpadFocus.apply(card) }
     }
 
@@ -604,7 +709,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         return row
     }
 
-    private fun kvRowStatus(k: String, online: Boolean): View {
+    private fun kvRowStatus(k: String, online: Boolean, connecting: Boolean = false): View {
         val row = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
@@ -622,12 +727,22 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             TextView(context).apply {
                 text = "\u25CF"
                 textSize = 10f
-                setTextColor(color(if (online) R.color.ok else R.color.err))
+                setTextColor(
+                    when {
+                        online -> color(R.color.ok)
+                        connecting -> color(R.color.colorPrimary)
+                        else -> color(R.color.err)
+                    },
+                )
             },
         )
         row.addView(
             TextView(context).apply {
-                text = if (online) " 在线" else " 离线"
+                text = when {
+                    online -> " 在线"
+                    connecting -> " 连接中…"
+                    else -> " 离线"
+                }
                 textSize = 12f
                 setTextColor(color(R.color.textMain))
             },
@@ -726,7 +841,10 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
-        dlg.setOnShowListener { buttons.firstOrNull()?.requestFocus() }
+        dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
+            buttons.firstOrNull()?.requestFocus()
+        }
         dlg.show()
     }
 
@@ -1047,6 +1165,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             .setNegativeButton("取消", null)
             .create()
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
             dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
@@ -1126,6 +1245,58 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         loadingMoreAstr = false
     }
 
+    /** 横竖屏切换后原地调整「已安装 / 账号卡」两栏的排列和权重，不重建页面 */
+    fun relayout() {
+        applyMainRowLayout()
+        refreshAccountCard()
+        post { DpadFocus.apply(this) }
+    }
+
+    private fun applyMainRowLayout() {
+        val row = mainRow ?: return
+        val left = leftCol ?: return
+        val host = accountCardHost ?: return
+        val narrow = com.astrbot.lite.ui.ScreenUtil.isNarrow(context)
+        row.orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        if (narrow) {
+            // 窄屏：账号卡压成单行横条（约 50dp），仍保留可见；下方整块高度
+            // 留给「已安装插件」列表。两者同屏，互不挤压。
+            host.visibility = View.VISIBLE
+            host.setPadding(0, 0, 0, 0)
+            host.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            row.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(300),
+            )
+            left.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+            lvInstalled?.minimumHeight = dp(120)
+        } else {
+            host.visibility = View.VISIBLE
+            row.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+            left.layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                1f,
+            ).apply { marginEnd = dp(8) }
+            host.setPadding(dp(8), 0, 0, 0)
+            host.layoutParams = LinearLayout.LayoutParams(
+                dp(180),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+    }
+
     fun refresh() {
         installed = PluginManager.installed()
         try {
@@ -1172,7 +1343,11 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                 InstallProgress.attach(taskId, title)
                 val ok = try {
                     block()
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    // 1.7.299：异常必须终结任务——旧版直接吞掉，任务一直 active，
+                    // 之后每次点安装都提示“正在安装中”（表现为按钮点一次就失效）。
+                    Logs.err("[安装] $title 异常: ${e.message}")
+                    InstallProgress.finish(false, "安装异常：${e.message?.take(80)}（残留已清理）")
                     false
                 }
                 handler.post {
@@ -1204,7 +1379,8 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             orientation = VERTICAL
             setPadding(dp(24), dp(12), dp(24), dp(8))
         }
-        val dlg = AlertDialog.Builder(context).setTitle(title).setView(v).create()
+        val scroll = ScrollView(context).apply { addView(v) }
+        val dlg = AlertDialog.Builder(context).setTitle(title).setView(scroll).create()
         val buttons = mutableListOf<Button>()
         for ((label, action) in actions) {
             val b = Button(context).apply {
@@ -1225,7 +1401,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         }
         val close = Button(context).apply {
             text = "关闭"
-            setOnClickListener { }
+            setOnClickListener { dlg.dismiss() }
         }
         buttons.add(close)
         v.addView(
@@ -1236,6 +1412,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             ).apply { bottomMargin = dp(6) },
         )
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, context, fitHeight = true)
             buttons.forEach {
                 it.isFocusable = true
                 it.isFocusableInTouchMode = true
@@ -1244,6 +1421,38 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             buttons.firstOrNull()?.requestFocus()
         }
         dlg.show()
+    }
+
+    /** 插件注册的 AstrBot hook 清单 */
+    private fun showHooksDialog(p: PluginInfo, hooks: List<String>) {
+        val msg = hooks.joinToString("\n") { "• ${PluginManager.hookLabel(it)}\n  $it" }
+        AlertDialog.Builder(context)
+            .setTitle("Hook · ${p.name}（${hooks.size} 个）")
+            .setMessage("该插件会接收以下 AstrBot 生命周期事件：\n\n$msg")
+            .setPositiveButton("关闭", null)
+            .show()
+    }
+
+    /** 插件自带 skills/ 清单（点击看完整执行说明） */
+    private fun showSkillsDialog(p: PluginInfo, skills: List<LlmSkill>) {
+        val items = skills.map { "${it.name}\n${it.desc}" }.toTypedArray()
+        AlertDialog.Builder(context)
+            .setTitle("Skill · ${p.name}（${skills.size} 个）")
+            .setItems(items) { _, i -> showSkillDetail(skills[i]) }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun showSkillDetail(skill: LlmSkill) {
+        val body = buildString {
+            if (skill.desc.isNotBlank()) append(skill.desc).append("\n\n")
+            append(skill.prompt.take(6000))
+        }
+        AlertDialog.Builder(context)
+            .setTitle(skill.name)
+            .setMessage(body)
+            .setPositiveButton("关闭", null)
+            .show()
     }
 
     private fun addAccountDialog() {
@@ -1308,6 +1517,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             .setNegativeButton("取消", null)
             .create()
         dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
             dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
@@ -1326,12 +1536,13 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
     }
 
     private fun showConfigDialog(p: PluginInfo) {
-        val editList = mutableListOf<EditText>()
+        // key → 取值器：bool 用开关（真正可点的按钮），其余用输入框
+        val readers = mutableListOf<Pair<String, () -> String>>()
         val inner = LinearLayout(context).apply {
             orientation = VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(16))
         }
-        for (f: PluginConfigField in p.config) {
+        for (f in p.config) {
             inner.addView(
                 TextView(context).apply {
                     text = f.label + "（" + f.key + "）"
@@ -1340,22 +1551,74 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                     setPadding(0, dp(6), 0, dp(2))
                 },
             )
-            val et = EditText(context).apply {
-                hint = f.value
-                maxLines = if (f.multiLine) 4 else 1
-                setTextSize(12f)
-                isFocusable = true
-                isFocusableInTouchMode = true
+            if (f.type == "bool") {
+                val on = f.value.trim().lowercase() in setOf("1", "true", "on", "yes")
+                val sw = Switch(context).apply {
+                    isChecked = on
+                    text = if (on) "已开启" else "已关闭"
+                    textSize = 13f
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    stateListAnimator = null
+                    setOnCheckedChangeListener { _, checked -> text = if (checked) "已开启" else "已关闭" }
+                }
+                DpadFocus.highlight(sw)
+                readers.add(f.key to { if (sw.isChecked) "1" else "0" })
+                inner.addView(sw)
+            } else if (isPathField(f)) {
+                val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+                val et = EditText(context).apply {
+                    setText(f.value)
+                    hint = "目录或文件的绝对路径"
+                    maxLines = 1
+                    setTextSize(12f)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                }
+                row.addView(et, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(mkBtn("选目录") { startPathPick(et, fileList = false, dirOnly = true, f.fileTypes) })
+                row.addView(mkBtn("选文件") { startPathPick(et, fileList = false, dirOnly = false, f.fileTypes) })
+                readers.add(f.key to { et.text.toString().trim() })
+                inner.addView(row)
+            } else if (f.type == "file") {
+                val et = EditText(context).apply {
+                    setText(normalizeFileList(f.value))
+                    hint = "[\"文件绝对路径\", ...]"
+                    maxLines = 4
+                    setTextSize(11f)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                }
+                readers.add(f.key to { et.text.toString().trim() })
+                inner.addView(et)
+                val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+                row.addView(mkBtn("添加文件") { startPathPick(et, fileList = true, dirOnly = false, f.fileTypes) })
+                row.addView(mkBtn("添加目录") { startPathPick(et, fileList = true, dirOnly = true, f.fileTypes) })
+                row.addView(mkBtn("清空") { et.setText("[]") })
+                inner.addView(row)
+            } else {
+                val et = EditText(context).apply {
+                    setText(f.value)
+                    hint = "默认：" + f.value
+                    maxLines = if (f.multiLine) 4 else 1
+                    setTextSize(12f)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                }
+                readers.add(f.key to { et.text.toString().trim() })
+                inner.addView(et)
             }
-            editList.add(et)
-            inner.addView(et)
         }
         val scroll = ScrollView(context)
         scroll.addView(inner)
         val dlg = AlertDialog.Builder(context)
             .setTitle("配置 ${p.name}")
             .setView(scroll)
-            .setPositiveButton("保存") { _, _ -> refresh() }
+            .setPositiveButton("保存") { _, _ ->
+                val values = readers.associate { (k, get) -> k to get() }
+                PluginManager.setConfigValues(p.id, values)
+                refresh()
+            }
             .setNegativeButton("取消", null)
             .create()
         dlg.setOnShowListener {
@@ -1375,7 +1638,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                 DpadFocus.chainScrollView(scroll)
             } catch (_: Throwable) {
             }
-            editList.firstOrNull()?.requestFocus()
+            inner.getChildAt(1)?.requestFocus()
         }
         dlg.show()
     }
@@ -1484,6 +1747,24 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
     }
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        val pp = pathPicks.remove(requestCode)
+        if (pp != null) {
+            if (resultCode != Activity.RESULT_OK) return true
+            val path = data?.getStringExtra("path") ?: data?.data?.path
+            val files = data?.getStringArrayListExtra("files") ?: arrayListOf()
+            if (pp.fileList && pp.dirOnly) {
+                if (files.isNotEmpty()) {
+                    appendFileList(pp.et, files)
+                } else {
+                    Toast.makeText(context, "该目录下没有找到匹配的文本文档", Toast.LENGTH_SHORT).show()
+                }
+            } else if (pp.fileList) {
+                if (!path.isNullOrBlank()) appendFileList(pp.et, listOf(path))
+            } else if (!path.isNullOrBlank()) {
+                pp.et.setText(path)
+            }
+            return true
+        }
         if (requestCode != reqImportPick || resultCode != Activity.RESULT_OK) return false
         val uri: Uri = data?.data ?: return false
         startInstallTask("import:local", "导入插件", {
@@ -1682,7 +1963,12 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             val col = LinearLayout(context).apply { orientation = VERTICAL }
             col.addView(
                 TextView(context).apply {
-                    text = "${p.name} v${p.version}  ${if (p.enabled) "\uD83D\uDFE2" else "\u26AA"}  ${TRIGGER_NAMES[p.trigger] ?: p.trigger}"
+                    text = "${p.name} v${p.version}  ${if (p.enabled) "\uD83D\uDFE2" else "\u26AA"}  " +
+                        if (p.type == "python" || PythonRuntime.hasPlugin(p.id)) {
+                            "触发方式：插件自定义"
+                        } else {
+                            TRIGGER_NAMES[p.trigger] ?: p.trigger
+                        }
                     textSize = 12f
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
                     setTextColor(color(R.color.textMain))

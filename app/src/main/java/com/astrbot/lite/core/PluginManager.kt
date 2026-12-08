@@ -22,6 +22,7 @@ data class PluginHit(
     val media: ByteArray? = null, // 生成的/本地取出的图片字节（localimage 型）：非空作为图片消息发出
     val mediaExt: String = "png", // media 的图片扩展名
     val buttons: String? = null, // 交互按钮行（JSON 数组，QQ keyboard.content.rows 结构）
+    val parts: List<PythonRuntime.PyPart> = emptyList(), // 1.7.322：Python 插件富媒体消息链
 )
 
 /** 可被 LLM 调用的技能（LLM 触发） */
@@ -91,6 +92,13 @@ object PluginManager {
         val episodes: List<AnimeEpisode> = emptyList(),
         /** 创建时间：与网盘会话并存时，纯数字按“谁最近活跃”仲裁归属 */
         val createdAt: Long = System.currentTimeMillis(),
+        /** sources=片源列表 / episodes=选集列表 */
+        val stage: String = "episodes",
+        /** 邦宁云搜索返回的全部片源（当前按接口顺序展示） */
+        val sources: List<AnimeDownloader.IyResult> = emptyList(),
+        val sourceIndex: Int = -1,
+        val sourcePage: Int = 1,
+        val episodePage: Int = 1,
     )
     private val pendingAnime = ConcurrentHashMap<String, AnimeSession>()
 
@@ -156,77 +164,204 @@ object PluginManager {
     /** 该会话是否有待处理的番剧选集会话 */
     fun hasPendingAnime(sessionKey: String): Boolean = pendingAnime.containsKey(sessionKey)
 
-    /** 处理番剧选集 pending 会话（纯数字/取消/重搜），命中返回 PluginHit，未命中(null) 表示穿透重搜 */
+    private const val ANIME_SOURCES_PER_PAGE = 5
+    private const val ANIME_EPS_PER_PAGE = 10
+
+    /** 处理番剧 pending 会话：源列表/选集列表的序号、翻页、换源、取消；未命中(null) 表示新关键词重搜 */
     private fun handleAnimePending(key: String, text: String): PluginHit? {
         val pending = pendingAnime[key] ?: return null
-        // ① 纯数字 → 选集
-        val idx = text.toIntOrNull()
+        val t = text.trim()
+        // ① 序号（兼容「3」「选3」「第3集」）：源列表阶段选源，选集阶段选集
+        val idx = t.toIntOrNull()
+            ?: Regex("^(?:选|选集|第)\\s*(\\d+)\\s*集?$").find(t)?.groupValues?.get(1)?.toIntOrNull()
         if (idx != null) {
-            if (idx in 1..pending.episodes.size) {
-                val ep = pending.episodes[idx - 1]
-                val raw = ep.url ?: ""
-                if (raw.isNotBlank()) {
-                    val playUrl = if (raw.startsWith("http://") || raw.startsWith("https://")) {
-                        raw
-                    } else {
-                        try {
-                            AnimeDownloader.resolvePlayUrl(raw)
-                        } catch (_: Throwable) {
-                            null
-                        }
-                    }
-                    if (playUrl.isNullOrBlank()) {
-                        return PluginHit(true, "❌ 解析播放链接失败，请重选或发「取消」重新搜索。", null)
-                    }
-                    pendingAnime.remove(key)
-                    val reply = buildString {
-                        append("▶️ ${pending.title} ${ep.title}\n")
-                        append("☁️ 1080P 完整流（无需登录/大会员）\n\n")
-                        append("📋 m3u8 链接（复制到 VLC/MX 播放）：\n")
-                        append("```\n$playUrl\n```\n")
-                        append("\n（不可播时发「取消」重新搜索。）")
-                    }
-                    Logs.info("[番剧] 选集 $idx/${pending.episodes.size} → ${ep.title}")
-                    return PluginHit(true, reply, null)
-                }
-                return PluginHit(true, "\u274c 获取播放链接失败，请稍后重试。", null)
+            return if (pending.stage == "sources") {
+                selectAnimeSource(key, pending, idx)
+            } else {
+                selectAnimeEpisode(key, pending, idx)
             }
-            return PluginHit(true, "\u274c 无效编号，请回复 1-${pending.episodes.size} 的编号，或「取消」。", null)
         }
-        // ② 取消
-        if (text == "取消" || text == "cancel" || text == "取消选集" || text == "c") {
+        // ② 翻页：+ / - / 下一页 / 上一页 / +2 / -2
+        val delta = when {
+            t == "+" || t == "下一页" || t == "下页" -> 1
+            t == "-" || t == "上一页" || t == "上页" -> -1
+            else -> Regex("^([+-])(\\d+)$").find(t)?.let {
+                val d = it.groupValues[2].toIntOrNull() ?: 0
+                if (it.groupValues[1] == "+") d else -d
+            }
+        }
+        if (delta != null) return turnAnimePage(key, pending, delta)
+        // ③ 换源：从选集返回片源列表
+        if (t == "换源" && pending.stage == "episodes" && pending.sources.isNotEmpty()) {
+            val page = pending.sourceIndex.coerceAtLeast(0) / ANIME_SOURCES_PER_PAGE + 1
+            val ns = pending.copy(stage = "sources", sourcePage = page, createdAt = System.currentTimeMillis())
+            pendingAnime[key] = ns
+            return renderAnimeSources(ns)
+        }
+        // ④ 取消
+        if (t == "取消" || t == "cancel" || t == "取消选集" || t == "c") {
             pendingAnime.remove(key)
-            Logs.info("[番剧] 用户取消选集")
-            return PluginHit(true, "✅ 已取消选集。", null)
+            Logs.info("[番剧] 用户结束看番")
+            return PluginHit(true, "✅ 已结束看番。", null)
         }
-        // ③ 带关键词重搜（如 "看番 鬼灭之刃"）→ 穿透到搜索流程
+        // ⑤ 其它内容：穿透，按新关键词重搜
         return null
     }
 
-    /** 云播搜索第 1 条结果 → 直接进入选集列表；titles=B 站补的集标题（可空，数量对不上则不拼） */
-    private fun iyFirstPick(key: String, keyword: String, pick: AnimeDownloader.IyResult, titles: List<String>?): PluginHit {
-        val sameSize = titles != null && titles.size == pick.eps.size
-        val eps = pick.eps.mapIndexed { i, (n, s) ->
-            val t = if (sameSize) titles?.getOrNull(i)?.trim() else null
-            val label = if (t.isNullOrEmpty()) n else "$n $t"
-            AnimeEpisode(i + 1, label, s, "", "iy")
+    private fun sourceLine(src: AnimeDownloader.IyResult): String {
+        val info = src.describe.replace("★", "/").trim().ifBlank { "未知信息" }
+        val mark = src.userMark.trim().takeIf { it.isNotBlank() && it != "null" } ?: "普通"
+        val sid = src.typeId.ifBlank { "?" }
+        return "${src.name.ifBlank { "未命名" }} · $info · $mark · ${src.eps.size}集 · $sid"
+    }
+
+    /** 搜索结果 → 片源列表（每页 5 个，保留接口返回的全部 20 个） */
+    private fun iySourcePick(key: String, query: String, sources: List<AnimeDownloader.IyResult>): PluginHit {
+        val s = AnimeSession(
+            keyword = query,
+            animeId = query,
+            title = sources.firstOrNull()?.name?.ifBlank { query } ?: query,
+            stage = "sources",
+            sources = sources,
+            sourcePage = 1,
+            createdAt = System.currentTimeMillis(),
+        )
+        pendingAnime[key] = s
+        Logs.info("[云播]「$query」→ ${sources.size} 个片源（首条 ${sources.firstOrNull()?.name} ${sources.firstOrNull()?.typeId}）")
+        return renderAnimeSources(s)
+    }
+
+    private fun renderAnimeSources(session: AnimeSession): PluginHit {
+        val n = session.sources.size
+        val pages = ((n + ANIME_SOURCES_PER_PAGE - 1) / ANIME_SOURCES_PER_PAGE).coerceAtLeast(1)
+        val page = session.sourcePage.coerceIn(1, pages)
+        val start = (page - 1) * ANIME_SOURCES_PER_PAGE
+        val end = minOf(start + ANIME_SOURCES_PER_PAGE, n)
+        val sb = StringBuilder()
+        sb.append("🎬 「${session.keyword}」找到 $n 个片源（第 $page/$pages 页）\n\n")
+        for (i in start until end) sb.append("${i + 1}. ${sourceLine(session.sources[i])}\n")
+        sb.append("\n回复序号选源；+ 下一页 / - 上一页；取消 结束。")
+        return PluginHit(true, sb.toString(), null)
+    }
+
+    private fun renderAnimeEpisodes(session: AnimeSession): PluginHit {
+        val n = session.episodes.size
+        val pages = ((n + ANIME_EPS_PER_PAGE - 1) / ANIME_EPS_PER_PAGE).coerceAtLeast(1)
+        val page = session.episodePage.coerceIn(1, pages)
+        val start = (page - 1) * ANIME_EPS_PER_PAGE
+        val end = minOf(start + ANIME_EPS_PER_PAGE, n)
+        val src = session.sources.getOrNull(session.sourceIndex)
+        val sb = StringBuilder()
+        sb.append("🎬 ${session.title}")
+        if (src != null) {
+            sb.append(" · ${src.typeId.ifBlank { "?" }}")
+            val mark = src.userMark.trim()
+            if (mark.isNotBlank() && mark != "null") sb.append(" · $mark")
         }
-        pendingAnime[key] = AnimeSession(keyword = keyword, animeId = pick.name, title = pick.name, episodes = eps)
-        val reply = buildString {
-            append("🎬 ${pick.name}")
-            if (pick.describe.isNotBlank()) append("（${pick.describe}）")
-            append("\n☁️ 共 ${eps.size} 集 · 1080P 完整流\n\n")
-            val show = eps.take(60)
-            show.forEachIndexed { i, ep -> append("${i + 1}. ${ep.title}\n") }
-            if (eps.size > 60) append("…（共 ${eps.size} 集，直接回复 1-${eps.size} 的编号即可）\n")
-            when {
-                titles == null -> append("\n⚠️ 集标题获取失败（B 站接口被风控），暂只显示集数，稍后重试可能恢复。")
-                !sameSize -> append("\n⚠️ 集标题数量不匹配（B 站 ${titles.size} vs 云播 ${pick.eps.size}），暂只显示集数。")
+        sb.append("\n共 $n 集 · 第 $page/$pages 页（第${start + 1}-$end 集）\n\n")
+        for (i in start until end) sb.append("${i + 1}. ${session.episodes[i].title}\n")
+        sb.append("\n回复集数选择；+ / - 翻页；换源 返回片源列表；取消 结束。")
+        return PluginHit(true, sb.toString(), null)
+    }
+
+    private fun selectAnimeSource(key: String, session: AnimeSession, idx: Int): PluginHit {
+        if (idx !in 1..session.sources.size) {
+            return PluginHit(true, "❌ 无效片源序号，请回复 1-${session.sources.size} 的编号。", null)
+        }
+        val src = session.sources[idx - 1]
+        val eps = src.eps.mapIndexed { i, (name, url) ->
+            AnimeEpisode(i + 1, name.ifBlank { "第${i + 1}集" }, url, "", "iy")
+        }
+        if (eps.isEmpty()) {
+            return PluginHit(true, "❌ 该片源没有可用剧集，请换一个源。", null)
+        }
+        val probe = eps.firstOrNull()?.url
+        val hasParser = src.player.isNotBlank()
+        if (probe.isNullOrBlank() || (!hasParser && !AnimeDownloader.iyPlayable(probe))) {
+            return PluginHit(true, "❌ 该片源是预览图/失效视频，无法播放。\n请换一个源（回复其它序号）。", null)
+        }
+        val ns = session.copy(
+            stage = "episodes",
+            sourceIndex = idx - 1,
+            episodes = eps,
+            episodePage = 1,
+            title = src.name.ifBlank { session.keyword },
+            createdAt = System.currentTimeMillis(),
+        )
+        pendingAnime[key] = ns
+        Logs.info("[番剧] 选源 $idx/${session.sources.size}（${src.typeId}，${eps.size}集）")
+        return renderAnimeEpisodes(ns)
+    }
+
+    private fun selectAnimeEpisode(key: String, session: AnimeSession, idx: Int): PluginHit {
+        if (idx !in 1..session.episodes.size) {
+            return PluginHit(true, "❌ 无效集数，请回复 1-${session.episodes.size} 的集数。", null)
+        }
+        val ep = session.episodes[idx - 1]
+        val raw = ep.url ?: ""
+        if (raw.isBlank()) return PluginHit(true, "❌ 该集没有可用播放地址，请换源。", null)
+        val playUrl = if (raw.startsWith("http://") || raw.startsWith("https://")) {
+            raw
+        } else {
+            try {
+                AnimeDownloader.resolvePlayUrl(raw)
+            } catch (_: Throwable) {
+                null
             }
-            append("\n请回复编号选择集数，或「取消」。")
         }
-        Logs.info("[云播]「${pick.name}」源=${pick.typeId} ${eps.size}集 标题=${if (sameSize) "有" else "无"}")
-        return PluginHit(true, reply, null)
+        if (playUrl.isNullOrBlank()) {
+            return PluginHit(true, "❌ 解析播放链接失败，请换源或发「取消」重新搜索。", null)
+        }
+        val src = session.sources.getOrNull(session.sourceIndex)
+        val parser = src?.player.orEmpty()
+        val hasParser = parser.isNotBlank()
+        if (!hasParser && !AnimeDownloader.iyPlayable(playUrl)) {
+            return PluginHit(
+                true,
+                "❌ 这个片源返回的是预览图/失效视频，邦宁云播放器打不开。\n发「换源」换一个片源试试。",
+                null,
+            )
+        }
+        val player = if (hasParser) {
+            parser + playUrl
+        } else {
+            AnimeDownloader.iyPlayerUrl(playUrl, "${session.title} ${ep.title}")
+        }
+        val sb = StringBuilder()
+        sb.append("▶️ ${session.title} ${ep.title}\n")
+        if (src != null) {
+            sb.append("☁️ 源 ${src.typeId.ifBlank { "?" }}")
+            val mark = src.userMark.trim()
+            if (mark.isNotBlank() && mark != "null") sb.append(" · $mark")
+            sb.append(" · 共 ${session.episodes.size} 集\n")
+        }
+        sb.append(if (hasParser) "\n🚀 第三方解析播放（点开即可）：\n" else "\n🚀 邦宁云在线播放（点开即可）：\n")
+        sb.append(player).append("\n\n")
+        sb.append("（发「换源」换片源，发「取消」结束）")
+        pendingAnime[key] = session.copy(createdAt = System.currentTimeMillis())
+        Logs.info("[番剧] 选集 $idx/${session.episodes.size}（${src?.typeId}）→ ${ep.title}")
+        return PluginHit(true, sb.toString(), null)
+    }
+
+    private fun turnAnimePage(key: String, session: AnimeSession, delta: Int): PluginHit {
+        val isSources = session.stage == "sources"
+        val size = if (isSources) session.sources.size else session.episodes.size
+        val per = if (isSources) ANIME_SOURCES_PER_PAGE else ANIME_EPS_PER_PAGE
+        val pages = ((size + per - 1) / per).coerceAtLeast(1)
+        val cur = if (isSources) session.sourcePage else session.episodePage
+        val page = (cur + delta).coerceIn(1, pages)
+        val ns = if (isSources) {
+            session.copy(sourcePage = page, createdAt = System.currentTimeMillis())
+        } else {
+            session.copy(episodePage = page, createdAt = System.currentTimeMillis())
+        }
+        pendingAnime[key] = ns
+        val hit = if (isSources) renderAnimeSources(ns) else renderAnimeEpisodes(ns)
+        if (page == cur && delta != 0) {
+            val edge = if (delta > 0) "已经是最后一页" else "已经是第一页"
+            return PluginHit(true, (hit.reply ?: "") + "\n（$edge）", null)
+        }
+        return hit
     }
 
     /**
@@ -570,7 +705,10 @@ object PluginManager {
             val updated = entry.copy(
                 enabled = existing.enabled,
                 // 文本替换升级：旧 rules（源→目标）一次性迁移进 find/replace 分对字段，老规则不丢
-                config = if (entry.id == "wordreplace") migrateWordReplaceConfig(existing.config, mergedCfg) else mergedCfg,
+                config = when (entry.id) {
+                    "wordreplace" -> migrateWordReplaceConfig(existing.config, mergedCfg)
+                    else -> mergedCfg
+                },
             )
             File(pluginDir(entry.id), "plugin.json").writeText(updated.toJson())
         }
@@ -766,6 +904,7 @@ object PluginManager {
      */
     fun uninstall(id: String, onProgress: (Int, String, Int, Int) -> Unit): Boolean {
         pluginSkillCache.remove(id)
+        pluginHookCache.remove(id)
         val liteDir = pluginDir(id)
         val pyDir = try {
             com.astrbot.lite.core.PythonRuntime.pluginDir(id)
@@ -825,6 +964,7 @@ object PluginManager {
         val p = installed(id) ?: return
         File(pluginDir(id), "plugin.json").writeText(p.copy(enabled = enabled).toJson())
         pluginSkillCache.remove(id)
+        pluginHookCache.remove(id)
         Logs.info("[插件] ${p.name} ${if (enabled) "启用" else "停用"}")
         QQPanelSync.requestSync()
     }
@@ -833,6 +973,10 @@ object PluginManager {
     fun setTrigger(id: String, trigger: String) {
         if (id == "help") return
         val p = installed(id) ?: return
+        if (isAstrBotPlugin(p)) {
+            Logs.info("[插件] ${p.name} 是 AstrBot 插件，触发方式由插件自身决定，忽略 Lite 设置")
+            return
+        }
         File(pluginDir(id), "plugin.json").writeText(p.copy(trigger = trigger).toJson())
         Logs.info("[插件] ${p.name} 触发方式改为 ${TRIGGER_NAMES[trigger] ?: trigger}")
     }
@@ -925,6 +1069,21 @@ object PluginManager {
             } catch (_: Exception) {
                 ""
             }
+            // 1.7.317：ZIP 导入的 AstrBot 插件同样要装进统一 Python 环境。
+            // 旧版只生成 Lite plugin.json：原生命令不会运行、pages/ WebUI 也没有「Web 界面」入口
+            // （「我会牢牢记住你」ZIP 安装后无入口的根因；市场安装链路一直有这一步）。
+            if (isZip && pid.isNotEmpty()) {
+                try {
+                    InstallProgress.update("写入 Python 统一环境…", 55)
+                    if (PythonRuntime.installZip(pid, bytes)) {
+                        PythonRuntime.putAlias(pid, pid)
+                        val marked = org.json.JSONObject(jsonText ?: "{}").apply { put("type", "python") }
+                        jsonText = marked.toString()
+                    }
+                } catch (e: Exception) {
+                    Logs.warn("[导入] Python 统一环境安装失败（保留 Lite 转换结果）: ${e.message}")
+                }
+            }
             // 1.7.201：安装前备份已有同名插件，失败/取消时恢复，成功时丢弃
             backup = if (pid.isNotEmpty()) backupExistingPlugin(pid) else null
             if (InstallProgress.isCancelled()) {
@@ -933,7 +1092,8 @@ object PluginManager {
                 return false
             }
             InstallProgress.update("写入插件目录…", 60)
-            if (!installPluginJson(jsonText, assets)) {
+            val jsonForInstall = jsonText
+            if (jsonForInstall.isNullOrBlank() || !installPluginJson(jsonForInstall, assets)) {
                 if (pid.isNotEmpty()) cleanupInstall(pid, backup)
                 InstallProgress.finish(false, "写入插件目录失败（残留已清理）")
                 return false
@@ -984,6 +1144,7 @@ object PluginManager {
         }
         if (assets.isNotEmpty()) Logs.info("插件资产已持久化 ${assets.size} 项")
         pluginSkillCache.remove(p.id)
+        pluginHookCache.remove(p.id)
         Logs.info("插件“${p.name} v${p.version}”安装成功")
         QQPanelSync.requestSync()
         true
@@ -1131,14 +1292,11 @@ object PluginManager {
             // 进度静默丢弃。这里先取到本线程的任务 id，回调里用 updateFor 显式带上。
             val taskId = InstallProgress.currentId()
             val lastTick = java.util.concurrent.atomic.AtomicLong(0L)
-            var bytes = PluginConverter.downloadWithMirror(
-                zipUrl,
-                sourceLabel = "AstrBot",
-                onProgress = { done, total ->
-                    // 节流：~120ms 一次（跨线程用原子量，避免 4 线程互相覆盖导致时序错乱）
-                    val now = System.currentTimeMillis()
-                    val prev = lastTick.get()
-                    if (now - prev < 120 && total > 0 && done < total) return@downloadWithMirror
+            val onProg: (Long, Long) -> Unit = { done, total ->
+                // 节流：~120ms 一次（跨线程用原子量，避免 4 线程互相覆盖导致时序错乱）
+                val now = System.currentTimeMillis()
+                val prev = lastTick.get()
+                if (now - prev >= 120 || (total > 0 && done >= total)) {
                     lastTick.set(now)
                     if (total > 0) {
                         val pct = (done * 45 / total).toInt().coerceIn(0, 45)
@@ -1146,16 +1304,46 @@ object PluginManager {
                     } else {
                         InstallProgress.updateFor(taskId, "下载插件包 ${done / 1024} KB", 10)
                     }
-                },
+                }
+            }
+            // 1.7.299：多候选下载——先试缓存条目的地址，再用 GitHub 归档（自动展开全部镜像）。
+            // 修复：WSA/国内直连 github.com:443 被拒时，旧版只试「所选镜像/直连」两个候选就报下载失败。
+            val candidates = mutableListOf<String>()
+            candidates.add(zipUrl)
+            PluginConverter.githubRepoZip(entry.repo)?.let { candidates.add(it) }
+            var bytes = PluginConverter.downloadPackage(
+                candidates,
+                onProgress = onProg,
                 shouldCancel = { InstallProgress.isCancelled() },
                 // 只换阶段文案，不重置百分比（旧版 update(stage, 0) 会让进度条中途退回 0）
                 onSourceChange = { stage -> InstallProgress.stageFor(taskId, stage) },
             )
             if (bytes == null) {
-                Logs.err("插件 ${entry.shownName} 下载失败：$zipUrl")
+                // 缓存的市场条目可能过期（旧下载地址已失效）：强制拉最新市场条目再试一次
+                InstallProgress.updateFor(taskId, "下载失败，正在刷新市场地址重试…", 20)
+                val freshUrl = try {
+                    PluginConverter.freshMarketEntry(entry.name)?.zipUrl
+                } catch (_: Exception) {
+                    null
+                }
+                if (!freshUrl.isNullOrBlank() && freshUrl != zipUrl) {
+                    Logs.info("[安装] 使用最新市场地址重试：${freshUrl.take(110)}")
+                    bytes = PluginConverter.downloadPackage(
+                        listOf(freshUrl),
+                        onProgress = onProg,
+                        shouldCancel = { InstallProgress.isCancelled() },
+                        onSourceChange = { stage -> InstallProgress.stageFor(taskId, stage) },
+                    )
+                } else {
+                    Logs.warn("[安装] 未能获取更新的市场下载地址（name=${entry.name}）")
+                }
+            }
+            if (bytes == null) {
+                val why = PluginConverter.lastPackageError.ifBlank { "连接失败" }
+                Logs.err("插件 ${entry.shownName} 下载失败：$zipUrl（$why）")
                 if (cancelCheckpoint(pid, backup)) return false
                 cleanupInstall(pid, backup)
-                InstallProgress.finish(false, "下载失败（已清理半成品）")
+                InstallProgress.finish(false, "下载失败：$why（已清理半成品）")
                 return false
             }
             if (cancelCheckpoint(pid, backup)) return false
@@ -1321,6 +1509,12 @@ object PluginManager {
     // ---------------- 消息处理 ----------------
 
     /**
+     * AstrBot 市场插件：触发方式由插件自身决定（@filter.command / hook / _conf_schema 配置），
+     * Lite 的「触发方式」设置对它不生效——只保留「启用/停用」。
+     */
+    private fun isAstrBotPlugin(p: PluginInfo): Boolean = p.type == "python" || PythonRuntime.hasPlugin(p.id)
+
+    /**
      * 被动命令匹配（re: 正则命令除外）：**词边界匹配**——命令后必须是 空格/冒号/斜杠，
      * 或紧贴数字（如 打开2、选择3）。绝不能只按 startsWith(m) 匹配——"打开电视""选择困难症"
      * "帮助我"等日常话语会以"打开/选择/帮助"开头，被插件误拦截（这是网盘"用不了"的根因）。
@@ -1354,7 +1548,7 @@ object PluginManager {
         for (p in installed()) {
             if (p.id == "help") continue
             if (p.type == "builtin") continue
-            if (p.type == "python") continue
+            if (isAstrBotPlugin(p)) continue
             if (!p.enabled || p.trigger != "passive") continue
             for (c in p.commands) {
                 val m = c.match.trim()
@@ -1388,6 +1582,52 @@ object PluginManager {
     )
 
     /**
+     * 1.7.314：把 QQ 事件的发送者/群/消息 id 序列化给 Python 垫片。
+     * 旧版分发只传 sessionKey，垫片里 sender.id 恒为 0 → 插件
+     * `event.get_sender_id()` 永远拿不到人（签到、按用户存档类插件直接失败）。
+     */
+    private fun pyEventJson(ev: QqMessageEvent?): String {
+        if (ev == null) return ""
+        return try {
+            val isGroup = ev.kind == "group"
+            val senderId = ev.memberOpenid.ifBlank { ev.openid }
+            val groupId = if (isGroup) ev.openid else ""
+            val umoType = if (isGroup) "GroupMessage" else "FriendMessage"
+            org.json.JSONObject().apply {
+                put("sender_id", senderId)
+                put("sender_name", ev.sender)
+                put("group_id", groupId)
+                put("session_id", if (isGroup) ev.openid else senderId)
+                put("is_group", isGroup)
+                put("is_admin", false) // QQ 官方机器人没有管理员概念
+                put("message_id", ev.msgId)
+                put("platform", "qq_official")
+                put("umo", "qq_official:$umoType:" + (if (isGroup) groupId else senderId))
+                put(
+                    "raw",
+                    org.json.JSONObject().apply {
+                        put("post_type", "message")
+                        put("message_type", if (isGroup) "group" else "private")
+                        put("user_id", senderId)
+                        put("group_id", groupId)
+                        put("message_id", ev.msgId)
+                        put("self_id", "")
+                        put(
+                            "sender",
+                            org.json.JSONObject().apply {
+                                put("user_id", senderId)
+                                put("nickname", ev.sender)
+                            },
+                        )
+                    },
+                )
+            }.toString()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /**
      * 被动触发（命令）命中检测：只匹配 trigger=passive 的已启用插件。
      * 命中 reply 型 → 直接回复；命中 prompt 型 → 返回 extraPrompt 交给 AI；
      * netdisk 型 → 交给网盘助手处理；webhook 型 → 调用外部接口。
@@ -1403,14 +1643,30 @@ object PluginManager {
                 return it
             }
         }
+        // 看番多步流程的控制词：换源 / 翻页（数字走下面的仲裁；取消走通用清理）
+        if (sessionKey != null && pendingAnime.containsKey(sessionKey)) {
+            val ctrl = text.trim()
+            if (ctrl == "换源" ||
+                ctrl == "+" ||
+                ctrl == "-" ||
+                ctrl == "下一页" ||
+                ctrl == "上一页" ||
+                ctrl == "下页" ||
+                ctrl == "上页" ||
+                Regex("^[+-]\\d+$").matches(ctrl) ||
+                Regex("^(?:选|选集|第)\\s*\\d+\\s*集?$").matches(ctrl)
+            ) {
+                handleAnimePending(sessionKey, ctrl)?.let { return it }
+            }
+        }
         // "/命令" 归一化：QQ 菜单按钮/用户习惯发「/看番 xxx」——去掉 / 后能命中插件命令则等价处理。
         // 只对不带 / 的命令归一化（/help、/anime 等自带斜杠的命令走原匹配，不受影响）。
         if (text.startsWith("/") && text.length > 1) {
             val stripped = text.substring(1)
             val hit = installed().any { p ->
                 p.enabled &&
-                    p.trigger == "passive" &&
                     p.type != "builtin" &&
+                    (p.trigger == "passive" || isAstrBotPlugin(p)) &&
                     p.commands.any { c ->
                         val m = c.match.trim()
                         when {
@@ -1504,17 +1760,18 @@ object PluginManager {
         val cands = collectPassiveMatches(text)
         val chosen = pickCandidate(cands)
         if (chosen == null) {
-            val passive = installed().count { it.enabled && it.trigger == "passive" }
-            // Python 原生插件兜底：被动命令都没命中时，交给统一 Python 环境分发（AstrBot 市场插件）
+            val passive = installed().count { it.enabled && it.trigger == "passive" && !isAstrBotPlugin(it) }
+            // Python 原生插件兜底：AstrBot 插件的触发完全由插件自身决定（装饰器/hook/配置页），
+            // Lite 的「触发方式」对它无效——这里只要求启用，不再看 trigger。
             if (PythonRuntime.isReady()) {
                 val pyIds = installed()
-                    .filter { it.enabled && it.trigger == "passive" && (it.type == "python" || PythonRuntime.hasPlugin(it.id)) }
+                    .filter { it.enabled && isAstrBotPlugin(it) }
                     .map { it.id }
                 if (pyIds.isNotEmpty()) {
-                    val r = PythonRuntime.dispatchEx(pyIds, text, sessionKey ?: "*")
+                    val r = PythonRuntime.dispatchEx(pyIds, text, sessionKey ?: "*", pyEventJson(ev))
                     if (r != null) {
-                        Logs.info("[插件] Python 原生插件命中（${pyIds.size} 个候选）→ ${(r.reply ?: "（按钮消息）").take(60)}")
-                        return PluginHit(true, r.reply, null, buttons = r.buttons)
+                        Logs.info("[插件] Python 原生插件命中（${pyIds.size} 个候选）→ ${(r.reply ?: "（富媒体消息）").take(60)}")
+                        return PluginHit(true, r.reply, null, buttons = r.buttons, parts = r.parts)
                     }
                 }
             }
@@ -1552,15 +1809,12 @@ object PluginManager {
                     }
                     val query = argStr
                     Thread {
-                        // 云播搜索（isyour.love 官方接口），永远取第 1 条结果进选集
+                        // 邦宁云聚合搜索：一次返回 20 个片源，全部展示，由用户选源/选集
                         val iy = AnimeDownloader.isyourSearch(query)
                         if (iy.isEmpty()) {
                             videoFailNotify?.invoke(key, "❌ 未找到「$query」，换个关键词试试")
                         } else {
-                            // 补集标题：云播源只有「第01集」，用 B 站接口（无需登录）按完整片名搜，集数对齐才采用；失败不阻塞
-                            val first = iy.first()
-                            val titles = AnimeDownloader.fetchEpisodeTitles(first.name.ifBlank { query }, first.eps.size)
-                            val hit = iyFirstPick(key, query, first, titles)
+                            val hit = iySourcePick(key, query, iy)
                             videoFailNotify?.invoke(key, hit.reply ?: "")
                         }
                     }.apply {
@@ -2203,7 +2457,11 @@ object PluginManager {
         list.forEachIndexed { k, pl -> sb.append("${k + 1}. ${pl.name}\n") }
         sb.append("──────────────\n")
         sb.append("【${p.name}】v${p.version}${if (p.author.isNotBlank()) " by ${p.author}" else ""}\n")
-        sb.append("触发方式：${TRIGGER_NAMES[p.trigger] ?: p.trigger}\n")
+        if (isAstrBotPlugin(p)) {
+            sb.append("触发方式：由插件自身决定（命令/钩子/配置项，Lite 设置不干预）\n")
+        } else {
+            sb.append("触发方式：${TRIGGER_NAMES[p.trigger] ?: p.trigger}\n")
+        }
         val doc = p.doc.trim()
         if (doc.isNotBlank()) {
             sb.append(doc.take(400))
@@ -2218,11 +2476,48 @@ object PluginManager {
     }
 
     // ---------------- 触发方式：总是(hook) / LLM(技能) ----------------
+    /** 注入给模型的联网工具规则（websearch 启用时；工具由系统提供，模型按规则自主调用） */
+    fun webSearchHint(): String = "【联网工具】你可以使用这些工具：\n" +
+        "· web_search：搜索网页（参数 query）\n" +
+        "· web_fetch：快速读取静态网页纯文本（参数 url）\n" +
+        "· web_open：用浏览器打开网页（不加载图片/视频，保留文字、链接、按钮、输入框），返回可交互元素编号\n" +
+        "· web_click：点击元素编号（进入详情、翻页、触发下载）\n" +
+        "· web_type：在输入框编号里填写文字并可提交\n" +
+        "· web_back：返回上一页\n" +
+        "使用规则：\n" +
+        "1. 问题涉及实时或可能变化的信息（新闻、价格、天气、赛事、政策、人物近况、产品发布、统计数据等），" +
+        "或你需要核实事实时，先调用工具再回答；日常闲聊、常识和创作类问题不要调用。\n" +
+        "2. 问题包含多个领域或嵌套子问题时，可以在同一轮里同时发起多个不同关键词的 web_search，" +
+        "分别检索后再统一回答，不要只查一个领域就下结论。\n" +
+        "3. 需要点击、翻页、站内搜索或进入详情页时，用 web_open 打开后按返回的元素编号调用 web_click / web_type，" +
+        "每一步根据新页面自行决定下一步，直到拿到需要的信息。\n" +
+        "4. 如果用户要某个下载链接：找到下载按钮/链接后点它，系统不会真正下载，只把直链记录在结果里，你把直链告诉用户即可。\n" +
+        "5. 拿到结果后自行判断：资料不足可以继续操作，资料够了就停止调用并给出最终回答；" +
+        "如果新结果与已有页面重复、没有新信息，不要反复重试，直接用已有资料回答。\n" +
+        "6. 每次调用工具前，先用一句话说明这一步要做什么（例如「现在查询广东天气」），这句话会展示在思考过程里。\n" +
+        "7. 搜几轮、读多深由你按问题的实际需要自行规划，没有人工设定的次数上限；信息够了就停，不要为了凑步数继续。" +
+        "系统只保留安全上限（约 20 步）和重复/无新结果检测，用于防止死循环。\n" +
+        "8. 回答时用 [1][2] 标注引用，并在末尾列出「参考来源」；但引用和来源只是附加信息，" +
+        "正文的语气、措辞、称呼与表达习惯必须严格服从人设卡，不得把回答写成通用搜索报告或播报腔。\n" +
+        "9. 隐私（多用户 QQ 官方机器人）：任何用户、群成员、机器人宿主的位置都属于敏感信息。" +
+        "网站询问位置/地址/城市/邮编/坐标时，一律拒绝或只填「中国」；绝不填写省市区、街道、GPS 坐标，" +
+        "也不要根据 IP、聊天记录或记忆推断任何人的精确位置。用户要求「附近/本地」搜索时，只能按国家级处理或让用户自己搜索；" +
+        "查询公开地名（如北京天气）可以，但不得把它当成提问者所在位置。若网站必须提供精确位置才能继续，停止操作并告知用户。"
+
     /** 总是触发（hook）：返回所有 always 插件的指令，注入每次 AI 对话的系统提示 */
     fun alwaysInstructions(): List<String> {
         val out = mutableListOf<String>()
+        // 联网搜索插件启用时，额外告诉模型工具调用规则：由模型自主决定是否搜索、搜几个领域、几轮结束
+        if (webSearchEnabled()) out.add(webSearchHint())
         for (p in installed()) {
             if (!p.enabled || p.trigger != "always") continue
+            // AstrBot 插件的行为由它自己的 hook/命令/配置决定，不把 Lite 的「总是触发」指令注入模型
+            if (isAstrBotPlugin(p)) continue
+            // clock 型：时间日期感知。每次请求现取当前时间（不能缓存），直接注入
+            if (p.type == "clock") {
+                out.add(ClockPlugin.instruction(p.config))
+                continue
+            }
             val ins = p.commands.mapNotNull { c ->
                 c.prompt.ifBlank { c.reply?.ifBlank { null } }.takeIf { !it.isNullOrBlank() }
             }
@@ -2232,8 +2527,88 @@ object PluginManager {
         return out
     }
 
-    /** 插件自带 skills/ 扫描缓存：pluginId → (skills 目录 mtime, 技能列表) */
-    private val pluginSkillCache = ConcurrentHashMap<String, Pair<Long, List<LlmSkill>>>()
+    /** 联网搜索插件是否已启用（决定是否把「可以联网」告诉模型） */
+    fun webSearchEnabled(): Boolean = installed().any { it.type == "websearch" && it.enabled }
+
+    /** 联网搜索插件的配置（AI 联网时读取页数/字数） */
+    fun webSearchConfig(): List<PluginConfigField> = installed().firstOrNull { it.type == "websearch" && it.enabled }?.config ?: emptyList()
+
+    /** AstrBot 官方 hook（顺序即插件页展示顺序） */
+    private val ASTRBOT_HOOKS = listOf(
+        "on_astrbot_loaded" to "AstrBot 加载完成",
+        "on_platform_loaded" to "平台加载完成",
+        "on_agent_begin" to "Agent 开始运行",
+        "on_waiting_llm_request" to "等待 LLM 请求前",
+        "on_llm_request" to "LLM 请求前（可改写请求）",
+        "on_llm_response" to "LLM 回复后（可改写回复）",
+        "on_agent_done" to "Agent 运行结束",
+        "on_using_llm_tool" to "LLM 工具调用前",
+        "on_llm_tool_respond" to "LLM 工具调用后",
+        "on_decorating_result" to "发送前装饰消息",
+        "after_message_sent" to "消息发送后",
+        "on_plugin_error" to "插件处理异常",
+    )
+    private val ASTRBOT_HOOK_LABELS = ASTRBOT_HOOKS.toMap()
+
+    /** hook 静态扫描缓存：pluginId → (插件目录 mtime, hook 列表) */
+    private val pluginHookCache = ConcurrentHashMap<String, Pair<Long, List<String>>>()
+
+    fun hookLabel(kind: String): String = ASTRBOT_HOOK_LABELS[kind] ?: kind
+
+    /** 读取插件源码中注册的 AstrBot hook（静态扫描，避免为了展示按钮而提前执行插件代码） */
+    fun hooksOf(id: String): List<String> {
+        val root = try {
+            PythonRuntime.pluginDir(id)
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
+        val stamp = root.lastModified()
+        pluginHookCache[id]?.takeIf { it.first == stamp }?.let { return it.second }
+        val found = linkedSetOf<String>()
+        val files = mutableListOf<File>()
+        collectPyFiles(root, files, 0)
+        for (f in files) {
+            val text = try {
+                f.readText()
+            } catch (_: Exception) {
+                continue
+            }
+            if (text.isEmpty()) continue
+            for ((kind, _) in ASTRBOT_HOOKS) {
+                if (kind in found) continue
+                val re = Regex("@\\s*(?:[A-Za-z_][A-Za-z0-9_]*\\.)*" + Regex.escape(kind) + "\\b")
+                if (re.containsMatchIn(text)) found.add(kind)
+            }
+        }
+        val out = ASTRBOT_HOOKS.map { it.first }.filter { it in found }
+        pluginHookCache[id] = stamp to out
+        if (out.isNotEmpty()) Logs.info("[Hook] 插件 $id 注册 ${out.size} 个 hook：${out.joinToString("、")}")
+        return out
+    }
+
+    private fun collectPyFiles(dir: File, out: MutableList<File>, depth: Int) {
+        if (depth > 4 || out.size >= 300) return
+        val list = try {
+            dir.listFiles()
+        } catch (_: Exception) {
+            null
+        } ?: return
+        for (f in list) {
+            if (f.isDirectory) {
+                val n = f.name
+                if (n.startsWith(".") || n == "__pycache__" || n == "node_modules") continue
+                collectPyFiles(f, out, depth + 1)
+            } else if (f.name.endsWith(".py") && f.length() in 1..(2L * 1024 * 1024)) {
+                out.add(f)
+            }
+        }
+    }
+
+    /** 插件自带 skills/（供插件页展示；内部与 AI 注入共用同一份扫描缓存） */
+    fun skillsOf(id: String): List<LlmSkill> = installed(id)?.let { pluginSkillsOf(it) } ?: emptyList()
+
+    /** 插件自带 skills/ 扫描缓存：pluginId → (SKILL.md 文件戳, 技能列表) */
+    private val pluginSkillCache = ConcurrentHashMap<String, Pair<String, List<LlmSkill>>>()
 
     /** 找到插件根目录或一层子目录下的 skills/（兼容 zip 带顶层目录的布局） */
     private fun locateSkillsDir(root: File): File? {
@@ -2247,7 +2622,7 @@ object PluginManager {
     }
 
     /** 解析 SKILL.md：--- 之间的 name/description + 正文作为执行说明（对齐 AstrBot 4.13+ Agent Skills） */
-    private fun parseSkillFile(f: File, fallbackName: String): LlmSkill? {
+    private fun parseSkillFile(f: File, fallbackName: String, sourceLabel: String = "插件自带的 skills/"): LlmSkill? {
         val text = try {
             f.readText()
         } catch (_: Exception) {
@@ -2274,10 +2649,37 @@ object PluginManager {
             desc = body.lines().firstOrNull { it.isNotBlank() && !it.startsWith("#") }?.trim()?.take(80) ?: name
         }
         val skillName = "/" + name.trim().trimStart('/')
-        return LlmSkill(skillName, desc.take(120), "（来自插件自带的 skills/）\n" + body.take(12000))
+        return LlmSkill(skillName, desc.take(120), "（来自$sourceLabel）\n" + body.take(12000))
     }
 
-    /** 插件自带 skills/ 下的全部技能（按目录 mtime 缓存，避免每条消息重复读盘） */
+    /** 扫描一个 skills/ 目录：既支持目录下直接放 SKILL.md，也支持 <技能名>/SKILL.md */
+    private fun loadSkillDir(dir: File, sourceLabel: String): List<LlmSkill> {
+        val out = mutableListOf<LlmSkill>()
+        val single = File(dir, "SKILL.md")
+        if (single.isFile) {
+            parseSkillFile(single, dir.name, sourceLabel)?.let { out.add(it) }
+        } else {
+            dir.listFiles()?.sortedBy { it.name }?.forEach { d ->
+                if (d.isDirectory && !d.name.startsWith(".")) {
+                    val f = File(d, "SKILL.md")
+                    if (f.isFile) parseSkillFile(f, d.name, sourceLabel)?.let { out.add(it) }
+                }
+            }
+        }
+        return out
+    }
+
+    /** SKILL.md 文件戳：新增/编辑/删除技能都能让缓存失效（目录 mtime 不可靠） */
+    private fun skillStamp(dir: File): String = try {
+        dir.walkTopDown()
+            .filter { it.isFile && it.name.equals("SKILL.md", ignoreCase = true) }
+            .sortedBy { it.absolutePath }
+            .joinToString("|") { it.absolutePath + ":" + it.lastModified() + ":" + it.length() }
+    } catch (_: Exception) {
+        dir.lastModified().toString()
+    }
+
+    /** 插件自带 skills/ 下的全部技能（按 SKILL.md 文件戳缓存，避免每条消息重复读盘） */
     private fun pluginSkillsOf(p: PluginInfo): List<LlmSkill> {
         val root = try {
             PythonRuntime.pluginDir(p.id)
@@ -2285,37 +2687,66 @@ object PluginManager {
             null
         } ?: return emptyList()
         val skillsDir = locateSkillsDir(root) ?: return emptyList()
-        val stamp = skillsDir.lastModified()
+        val stamp = skillStamp(skillsDir)
         val cached = pluginSkillCache[p.id]
         if (cached != null && cached.first == stamp) return cached.second
-        val out = mutableListOf<LlmSkill>()
-        val single = File(skillsDir, "SKILL.md")
-        if (single.isFile) {
-            parseSkillFile(single, p.name)?.let { out.add(it) }
-        } else {
-            skillsDir.listFiles()?.sortedBy { it.name }?.forEach { d ->
-                if (d.isDirectory && !d.name.startsWith(".")) {
-                    val f = File(d, "SKILL.md")
-                    if (f.isFile) parseSkillFile(f, d.name)?.let { out.add(it) }
-                }
-            }
-        }
+        val out = loadSkillDir(skillsDir, "插件自带的 skills/")
         if (out.isNotEmpty()) Logs.info("[技能] 插件 ${p.name} 提供 ${out.size} 个 skills/ 技能")
         pluginSkillCache[p.id] = stamp to out
         return out
     }
 
-    /** LLM 触发：返回所有 llm 插件的技能列表（供大模型调用） */
-    fun llmSkills(): List<LlmSkill> {
+    /**
+     * AstrBot 运行期技能目录（1.7.337）：
+     * - data/workspaces/<umo>/skills（工作区，优先级最高）
+     * - data/skills（本地/全局技能）
+     * - data/plugin_data/<id>/skills（插件运行过程中生成的技能）
+     */
+    private fun externalSkillDirs(): List<Pair<File, String>> {
+        val root = PythonRuntime.astrBotDataRoot() ?: return emptyList()
+        val data = File(root, "data")
+        val out = mutableListOf<Pair<File, String>>()
+        File(data, "workspaces").listFiles()?.sortedBy { it.name }?.take(100)?.forEach { ws ->
+            if (ws.isDirectory) {
+                File(ws, "skills").takeIf { it.isDirectory }?.let { out.add(it to "工作区技能") }
+            }
+        }
+        File(data, "skills").takeIf { it.isDirectory }?.let { out.add(it to "本地技能") }
+        File(data, "plugin_data").listFiles()?.sortedBy { it.name }?.take(100)?.forEach { pd ->
+            if (pd.isDirectory) {
+                File(pd, "skills").takeIf { it.isDirectory }?.let { out.add(it to "插件生成技能") }
+            }
+        }
+        return out
+    }
+
+    /** 运行期技能（不缓存读盘成本很低；新增/修改后下一条消息即可见） */
+    private fun externalSkills(): List<LlmSkill> {
         val out = mutableListOf<LlmSkill>()
+        for ((dir, label) in externalSkillDirs()) out.addAll(loadSkillDir(dir, label))
+        return out
+    }
+
+    private fun normalizeSkillName(name: String): String = name.trim().lowercase().removePrefix("/")
+
+    /** LLM 触发：返回所有可用技能（运行期 skills + 插件 skills + Lite llm 插件命令） */
+    fun llmSkills(): List<LlmSkill> {
+        val merged = LinkedHashMap<String, LlmSkill>()
+        fun merge(list: List<LlmSkill>) {
+            for (s in list) merged.putIfAbsent(normalizeSkillName(s.name), s)
+        }
+        // AstrBot 优先级：工作区 > 本地 > 插件；同名只保留优先级最高的一份
+        merge(externalSkills())
         for (p in installed()) {
             if (!p.enabled) continue
-            // 插件自带 skills/（AstrBot 4.13+ Agent Skills）：不依赖 trigger，装了就可用
-            out.addAll(pluginSkillsOf(p))
+            merge(pluginSkillsOf(p))
+            // AstrBot 插件不走 Lite 的「LLM 触发」：命令/工具由插件自己注册
+            if (isAstrBotPlugin(p)) continue
             if (p.trigger != "llm") continue
             for (c in p.commands) {
                 val name = c.match.trim().ifBlank { "/" + p.name }
-                out.add(
+                merged.putIfAbsent(
+                    normalizeSkillName(name),
                     LlmSkill(
                         name = name,
                         desc = p.description.ifBlank { c.prompt.take(80) }.ifBlank { name },
@@ -2324,7 +2755,7 @@ object PluginManager {
                 )
             }
         }
-        return out
+        return merged.values.toList()
     }
 
     /** 按技能名查找 LLM 技能（忽略大小写与开头的 /） */
@@ -2344,6 +2775,8 @@ object PluginManager {
         val out = mutableListOf<Pair<Regex, String>>()
         for (p in installed()) {
             if (!p.enabled || p.trigger != "always") continue
+            // AstrBot 插件不参与 Lite 的 hook 文本清理（行为由插件自身控制）
+            if (isAstrBotPlugin(p)) continue
             // 字词替换：始终应用（按字面匹配，不当正则），逐行应用
             if (p.type == "wordreplace") {
                 out.addAll(wordReplaceRules(p.id))

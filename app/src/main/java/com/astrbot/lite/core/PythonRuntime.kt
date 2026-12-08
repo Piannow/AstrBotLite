@@ -108,7 +108,12 @@ object PythonRuntime {
 
     /** 把 AstrBot 插件 zip（原始）装进统一 Python 目录。返回是否成功。
      *  onEntry(已解压条目, 总条目[-1 未知]) 供安装进度显示（1.7.87） */
-    fun installZip(id: String, bytes: ByteArray, onEntry: ((Int, Int) -> Unit)? = null, shouldCancel: () -> Boolean = { false }): Boolean {
+    fun installZip(
+        id: String,
+        bytes: ByteArray,
+        onEntry: ((Int, Int) -> Unit)? = null,
+        shouldCancel: () -> Boolean = { false },
+    ): Boolean {
         val dir = File(apyDir, id).apply {
             deleteRecursively()
             mkdirs()
@@ -128,6 +133,20 @@ object PythonRuntime {
             var e = zis.nextEntry
             val base = dir.canonicalPath
             var count = 0
+            var totalBytes = 0L
+
+            // 逐级建目录；若旧版错误解压留下同名普通文件（如 views），先删掉
+            fun ensureParents(relPath: String) {
+                val parentRel = relPath.substringBeforeLast('/', "")
+                if (parentRel.isBlank()) return
+                var cur = dir
+                for (part in parentRel.split('/')) {
+                    if (part.isBlank()) continue
+                    cur = File(cur, part)
+                    if (cur.exists() && !cur.isDirectory) cur.delete()
+                    cur.mkdirs()
+                }
+            }
             while (e != null) {
                 if (shouldCancel()) {
                     try {
@@ -135,12 +154,27 @@ object PythonRuntime {
                     } catch (_: Exception) {}
                     return false
                 }
-                if (!e.isDirectory) {
-                    val f = File(dir, e.name)
+                // 1.7.322：Windows 下 Compress-Archive 等工具会用反斜杠做 ZIP 分隔符，
+                // ZipInputStream 不归一化 → 解压出名为 "插件目录\main.py" 的单文件，
+                // 目录条目 "views\" 也会被当成文件（后续 views/probe/app.js 全部写失败）。
+                // 必须在判断 isDirectory 之前统一按 / 处理。
+                val entryName = e.name.replace('\\', '/')
+                if (entryName.isEmpty()) {
+                    // 根条目，跳过
+                } else if (e.isDirectory || entryName.endsWith("/")) {
+                    File(dir, entryName).mkdirs()
+                } else {
+                    val f = File(dir, entryName)
                     val target = f.canonicalPath
                     if (target == base || target.startsWith(base + File.separator)) {
-                        f.parentFile?.mkdirs()
-                        f.writeBytes(zis.readBytes())
+                        // 1.7.319：限制单文件与解压总量，防 zip 炸弹把磁盘/内存撑爆
+                        val data = readEntryCapped(zis, MAX_ENTRY_BYTES)
+                        totalBytes += data.size
+                        if (totalBytes > MAX_TOTAL_BYTES) {
+                            throw IllegalStateException("插件包解压后超过 ${MAX_TOTAL_BYTES / 1024 / 1024}MB 限制")
+                        }
+                        ensureParents(entryName)
+                        f.writeBytes(data)
                     }
                 }
                 count++
@@ -153,6 +187,24 @@ object PythonRuntime {
             Logs.err("Python 插件 $id 解压失败: ${ex.message}")
             false
         }
+    }
+
+    /** 1.7.319：单文件/解压总量上限（防恶意插件包 zip 炸弹） */
+    private const val MAX_ENTRY_BYTES = 64L * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 256L * 1024 * 1024
+
+    private fun readEntryCapped(zis: java.util.zip.ZipInputStream, cap: Long): ByteArray {
+        val bos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val n = zis.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > cap) throw IllegalStateException("插件包单文件超过 ${cap / 1024 / 1024}MB 限制")
+            bos.write(buf, 0, n)
+        }
+        return bos.toByteArray()
     }
 
     fun uninstall(id: String) {
@@ -258,6 +310,9 @@ object PythonRuntime {
     /** 插件在统一 Python 环境的根目录（按别名解析；不存在返回 null）。Web 转换/探测用 */
     fun pluginDir(id: String): File? = File(apyDir, aliasDir(id)).takeIf { it.isDirectory }
 
+    /** AstrBot 数据根（<files>/astrbot_data）：data/skills、workspaces、plugin_data 都在这里 */
+    fun astrBotDataRoot(): File? = ctxRef?.let { File(it.filesDir, "astrbot_data") }
+
     /** 判断某插件是否装进了 Python 环境（有目录即视为"原生 Python 插件"） */
     fun hasPlugin(id: String): Boolean = File(apyDir, aliasDir(id)).exists()
 
@@ -272,12 +327,58 @@ object PythonRuntime {
      *         垫片报回的 import_errors 记入日志（市场插件触发失败时可据此定位，不再静默）。
      * @return 回复文本；null 表示无命中/未就绪（交给其他处理链）
      */
-    /** 分发结果：文本回复 + 可选的按钮行 JSON（QQ keyboard rows） */
-    data class PyDispatch(val reply: String?, val buttons: String?)
+    /**
+     * 1.7.322 富媒体 part：插件消息链/图片结果统一协议。
+     * type = text/image/record/video/file；内容三选一 url/path/b64。
+     */
+    data class PyPart(
+        val type: String,
+        val text: String = "",
+        val url: String = "",
+        val path: String = "",
+        val b64: String = "",
+        val name: String = "",
+    )
 
-    fun dispatch(pluginIds: List<String>, text: String, sessionKey: String): String? = dispatchEx(pluginIds, text, sessionKey)?.reply
+    /** 分发结果：文本回复 + 可选的按钮行 JSON（QQ keyboard rows）+ 富媒体 parts */
+    data class PyDispatch(
+        val reply: String?,
+        val buttons: String?,
+        val parts: List<PyPart> = emptyList(),
+    )
 
-    fun dispatchEx(pluginIds: List<String>, text: String, sessionKey: String): PyDispatch? {
+    /** 解析垫片返回的 parts 数组（容错：字段缺失/类型不符直接跳过） */
+    fun parseParts(arr: org.json.JSONArray?): List<PyPart> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val out = ArrayList<PyPart>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val type = o.optString("type").lowercase()
+            if (type !in listOf("text", "image", "record", "video", "file")) continue
+            val part = PyPart(
+                type = type,
+                text = o.optString("text"),
+                url = o.optString("url"),
+                path = o.optString("path"),
+                b64 = o.optString("b64"),
+                name = o.optString("name"),
+            )
+            if (part.type == "text" && part.text.isEmpty()) continue
+            if (part.type != "text" && part.url.isEmpty() && part.path.isEmpty() && part.b64.isEmpty()) continue
+            out.add(part)
+            if (out.size >= 20) break
+        }
+        return out
+    }
+
+    fun dispatch(
+        pluginIds: List<String>,
+        text: String,
+        sessionKey: String,
+        evJson: String = "",
+    ): String? = dispatchEx(pluginIds, text, sessionKey, evJson)?.reply
+
+    fun dispatchEx(pluginIds: List<String>, text: String, sessionKey: String, evJson: String = ""): PyDispatch? {
         if (!ready.get() || pluginIds.isEmpty()) return null
         return try {
             val py = Python.getInstance()
@@ -293,7 +394,8 @@ object PythonRuntime {
                 val m = PluginManager.configMap(pid)
                 if (m.isNotEmpty()) cfgJson.put(pid, JSONObject(m))
             }
-            val out = dispatchFn.call(idsJson, text, sessionKey, cfgJson.toString())
+            // 1.7.314：第 5 参传事件上下文（发送者/群/消息 id），插件 get_sender_id 等才有真实值
+            val out = dispatchFn.call(idsJson, text, sessionKey, cfgJson.toString(), evJson)
             val outStr = consumeLogs(out.toString())
             if (outStr.isBlank()) return null
             val o = JSONObject(outStr)
@@ -307,9 +409,14 @@ object PythonRuntime {
                 }
             }
             val buttons = o.optJSONArray("buttons")?.toString()
+            val parts = parseParts(o.optJSONArray("parts"))
             if (o.optString("ok") == "true") {
                 val reply = o.optString("reply").takeIf { it.isNotEmpty() }
-                if (reply != null || buttons != null) PyDispatch(reply, buttons) else null
+                if (reply != null || buttons != null || parts.isNotEmpty()) {
+                    PyDispatch(reply, buttons, parts)
+                } else {
+                    null
+                }
             } else if (o.optString("error").isNotBlank()) {
                 PyDispatch("插件执行失败：${o.optString("error").take(160)}", null)
             } else {
@@ -337,8 +444,13 @@ object PythonRuntime {
                 for (k in ie.keys()) Logs.warn("[Python] 按钮回调插件 $k 导入失败: ${ie.optString(k).take(160)}")
             }
             val buttons = o.optJSONArray("buttons")?.toString()
+            val parts = parseParts(o.optJSONArray("parts"))
             val reply = o.optString("reply").takeIf { it.isNotEmpty() }
-            if (reply != null || buttons != null) PyDispatch(reply, buttons) else null
+            if (reply != null || buttons != null || parts.isNotEmpty()) {
+                PyDispatch(reply, buttons, parts)
+            } else {
+                null
+            }
         } catch (e: Exception) {
             Logs.warn("[按钮] 回调分发异常: ${e.message}")
             null
@@ -389,7 +501,8 @@ object PythonRuntime {
                 try {
                     val o = JSONObject(outStr)
                     o.optJSONObject("import_errors")?.let { ie ->
-                        for (k in ie.keys()) Logs.warn("[Web桥] 插件 $k 导入失败: ${ie.optString(k).take(300)}")
+                        // 1.7.296：不再 take(300)——旧版把异常类名/消息砍光只剩 importlib 内部帧，无法排障
+                        for (k in ie.keys()) Logs.warn("[Web桥] 插件 $k 导入失败: ${ie.optString(k).take(1500)}")
                     }
                     if (o.optString("ok") != "true") {
                         Logs.warn("[Web桥] $method $path 失败: ${o.optString("error").take(200)}")
@@ -401,6 +514,31 @@ object PythonRuntime {
                 err("插件接口异常：${e.message?.take(160) ?: "unknown"}")
             }
         } ?: err("插件接口超时（${BRIDGE_TIMEOUT_SEC} 秒）")
+    }
+
+    /**
+     * 1.7.322：SSE 流拉取。LocalWebServer 在独立线程循环调用，每次最多阻塞 timeoutSec；
+     * 返回 {"kind":"chunk","text":...}/{"kind":"keepalive"}/{"kind":"end"}/{"kind":"error"}。
+     */
+    fun pullWebStream(handleId: String, timeoutSec: Double = 8.0): String? {
+        if (!ready.get() || handleId.isBlank()) return null
+        return try {
+            val fn = Python.getInstance().getModule("astralite_shim")?.get("pull_web_stream")
+                ?: return null
+            consumeLogs(fn.call(handleId, timeoutSec)?.toString() ?: "")
+        } catch (e: Exception) {
+            Logs.warn("[SSE] 拉取失败: ${e.message}")
+            null
+        }
+    }
+
+    /** 1.7.322：客户端断开/流结束，通知 Python 取消 async generator。 */
+    fun closeWebStream(handleId: String) {
+        if (!ready.get() || handleId.isBlank()) return
+        try {
+            Python.getInstance().getModule("astralite_shim")?.get("close_web_stream")?.call(handleId)
+        } catch (_: Exception) {
+        }
     }
 
     // ---------------- Python 桥接执行器（1.7.207） ----------------
@@ -482,6 +620,61 @@ object PythonRuntime {
             Python.getInstance().getModule("astralite_shim")?.get("set_ai_bridge")?.call(cfg)
         } catch (e: Exception) {
             Logs.warn("[LLM桥] 注入 AI 配置失败: ${e.message}")
+        }
+    }
+
+    /** 插件通过 @filter.llm_tool 注册的工具（1.7.323） */
+    data class PyTool(val name: String, val description: String, val parametersJson: String)
+
+    /** 读取插件注册的 LLM 工具 schema（先确保 ids 对应插件已导入，注册表才非空） */
+    fun listPluginTools(pluginIds: List<String>): List<PyTool> {
+        if (!ready.get() || pluginIds.isEmpty()) return emptyList()
+        val ids = JSONArray().apply { pluginIds.forEach { put(it) } }.toString()
+        return submitBridge(12L) {
+            try {
+                val fn = Python.getInstance().getModule("astralite_shim")?.get("list_llm_tools_json")
+                    ?: return@submitBridge null
+                val arr = JSONArray(fn.call(ids)?.toString() ?: "[]")
+                val out = mutableListOf<PyTool>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val n = o.optString("name").trim()
+                    if (n.isBlank()) continue
+                    out.add(
+                        PyTool(
+                            n,
+                            o.optString("description"),
+                            o.optJSONObject("parameters")?.toString()
+                                ?: "{\"type\":\"object\",\"properties\":{}}",
+                        ),
+                    )
+                }
+                out
+            } catch (e: Exception) {
+                Logs.warn("[插件工具] 读取工具列表失败: ${e.message}")
+                null
+            }
+        } ?: emptyList()
+    }
+
+    /** 执行插件注册的 LLM 工具；返回给模型看的文本（失败返回 ❌ 文案） */
+    fun callPluginTool(name: String, argsJson: String): String? {
+        if (!ready.get()) return null
+        return submitBridge(30L) {
+            try {
+                val fn = Python.getInstance().getModule("astralite_shim")?.get("call_llm_tool")
+                    ?: return@submitBridge null
+                val text = consumeLogs(fn.call(name, argsJson)?.toString() ?: return@submitBridge null)
+                val o = JSONObject(text)
+                if (o.optString("ok") == "true") {
+                    o.optString("result")
+                } else {
+                    "❌ 工具执行失败：${o.optString("error").take(300)}"
+                }
+            } catch (e: Exception) {
+                Logs.warn("[插件工具] $name 执行失败: ${e.message}")
+                null
+            }
         }
     }
 

@@ -74,6 +74,49 @@ object PersonaManager {
         }
     }
 
+    /** 按名字查找（AstrBot 的 persona_id 即显示名） */
+    fun findByName(name: String): Persona? = list().firstOrNull { it.name == name }
+
+    /** AstrBot persona_manager.create_persona：同名已存在时返回 null（官方会抛“已存在”） */
+    fun createByName(name: String, prompt: String, greeting: String, description: String = ""): Persona? {
+        val n = name.trim()
+        if (n.isEmpty() || n == "default") return null
+        if (findByName(n) != null) return null
+        val p = Persona(
+            id = newPersonaId(),
+            name = n,
+            avatar = "🎭",
+            description = description.ifBlank { "由插件生成" },
+            prompt = prompt.ifBlank { "你是$n。" },
+            greeting = greeting.ifBlank { "你好呀~" },
+            createdAt = System.currentTimeMillis(),
+        )
+        save(p)
+        Logs.info("插件已创建人设卡：“${p.name}”")
+        return p
+    }
+
+    /** AstrBot persona_manager.update_persona：按名字更新；default 映射到内置默认卡 */
+    fun updateByName(name: String, prompt: String?, greeting: String?): Persona? {
+        val n = name.trim()
+        val p = if (n == "default") get("default") else findByName(n)
+        if (p == null) return null
+        val np = p.copy(prompt = prompt ?: p.prompt, greeting = greeting ?: p.greeting)
+        save(np)
+        Logs.info("插件已更新人设卡：“${np.name}”")
+        return np
+    }
+
+    /** AstrBot persona_manager.delete_persona：按名字删除；default 不可删 */
+    fun deleteByName(name: String): Boolean {
+        val n = name.trim()
+        val p = if (n == "default") get("default") else findByName(n)
+        if (p == null || p.id == "default") return false
+        delete(p.id)
+        Logs.info("插件已删除人设卡：“${p.name}”")
+        return true
+    }
+
     fun newPersonaId(): String = "p" + System.currentTimeMillis()
 
     private fun defaultPersona(): Persona = Persona(

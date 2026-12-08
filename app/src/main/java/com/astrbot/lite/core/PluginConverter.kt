@@ -154,30 +154,107 @@ object PluginConverter {
         return if (shouldCancel()) null else bytes
     }
 
-    /** 下载字节；onProgress(已收, 总长[-1 未知]) 流式回调（安装进度用） */
+    /** 最近一次安装包下载失败原因（供安装失败提示，1.7.299） */
+    @Volatile
+    var lastPackageError: String = ""
+
+    /** 下载字节；onProgress(已收, 总长[-1 未知]) 流式回调（安装进度用）。
+     *  1.7.299：失败不再静默——记录 HTTP 状态/异常原因，并对瞬时网络错误重试一次。 */
     fun download(url: String, onProgress: ((Long, Long) -> Unit)? = null): ByteArray? {
-        return try {
-            val req = Request.Builder().url(url).header("User-Agent", "AstrBotLite/1.0 (Android)").build()
-            val resp = http.newCall(req).execute()
-            if (!resp.isSuccessful) return null
-            val body = resp.body ?: return null
-            if (onProgress == null) return body.bytes()
-            val total = body.contentLength()
-            val out = java.io.ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            body.byteStream().use { input ->
-                var n: Int
-                var done = 0L
-                while (input.read(buf).also { n = it } > 0) {
-                    out.write(buf, 0, n)
-                    done += n
-                    onProgress(done, total)
+        var lastMsg = "连接失败"
+        for (attempt in 1..2) {
+            try {
+                val req = Request.Builder().url(url).header("User-Agent", "AstrBotLite/1.0 (Android)").build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        lastMsg = "HTTP ${resp.code}"
+                        Logs.warn("[下载] $lastMsg：${url.take(110)}")
+                        return null
+                    }
+                    val body = resp.body ?: run {
+                        lastMsg = "响应为空"
+                        return null
+                    }
+                    val total = body.contentLength()
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    body.byteStream().use { input ->
+                        var n: Int
+                        var done = 0L
+                        while (input.read(buf).also { n = it } > 0) {
+                            out.write(buf, 0, n)
+                            done += n
+                            onProgress?.invoke(done, total)
+                        }
+                    }
+                    val bytes = out.toByteArray()
+                    if (bytes.isEmpty()) {
+                        lastMsg = "下载内容为空"
+                        Logs.warn("[下载] $lastMsg：${url.take(110)}")
+                        return null
+                    }
+                    return bytes
                 }
+            } catch (e: Exception) {
+                lastMsg = e.message?.take(80) ?: e.javaClass.simpleName
+                Logs.warn("[下载] 第 $attempt/2 次失败（$lastMsg）：${url.take(110)}")
             }
-            out.toByteArray()
-        } catch (_: Exception) {
-            null
         }
+        lastPackageError = lastMsg
+        return null
+    }
+
+    /**
+     * 1.7.299：安装包下载候选链——逐个 URL 尝试，GitHub 链接自动展开「所选镜像优先 + 其余镜像兜底」。
+     * 只接受 ZIP（PK 头）；若拿到网页/报错页会记录并继续下一个候选（旧版直接当成功，后面才莫名失败）。
+     */
+    fun downloadPackage(
+        urls: List<String>,
+        onProgress: ((Long, Long) -> Unit)? = null,
+        shouldCancel: () -> Boolean = { false },
+        onSourceChange: ((String) -> Unit)? = null,
+    ): ByteArray? {
+        lastPackageError = ""
+        val tried = LinkedHashSet<String>()
+        for (raw in urls) {
+            val u = raw.trim()
+            if (u.isEmpty()) continue
+            val cands = if (u.contains("github.com/")) ghMirrorCandidates(u) else listOf("直连" to u)
+            for ((name, cand) in cands) {
+                if (shouldCancel()) return null
+                if (!tried.add(cand)) continue
+                onSourceChange?.invoke("尝试 $name")
+                val b = download(cand, onProgress) ?: continue
+                if (b.size > 2 && b[0] == 'P'.code.toByte() && b[1] == 'K'.code.toByte()) {
+                    Logs.info("[下载] 成功（$name，${b.size / 1024}KB）")
+                    return b
+                }
+                lastPackageError = "返回内容不是 ZIP（${b.size} 字节，可能是网络拦截页）"
+                Logs.warn("[下载] $lastPackageError：${cand.take(110)}")
+            }
+        }
+        return null
+    }
+
+    /** GitHub 归档候选：所选镜像排第一，其余镜像依次兜底（WSA/国内直连 GitHub 常见 443 被拒）。 */
+    fun ghMirrorCandidates(url: String): List<Pair<String, String>> {
+        val chosen = GH_MIRRORS.firstOrNull { it.name == Config.ghMirror } ?: GH_MIRRORS.first()
+        val ordered = listOf(chosen) + GH_MIRRORS.filter { it.name != chosen.name }
+        return ordered.map { it.name to viaMirror(url, it.name) }
+    }
+
+    /** 1.7.299：安装时强制拉取最新市场条目——本地缓存条目可能已过期（下载地址失效/换域名）。 */
+    fun freshMarketEntry(name: String, userUrl: String = ""): AstrBotMarketEntry? {
+        val urls = mutableListOf<String>()
+        if (userUrl.isNotBlank()) urls.add(userUrl)
+        urls.add(DEFAULT_MARKET_URL)
+        urls.add("https://api.soulter.top/plugins")
+        urls.add("https://cdn.jsdelivr.net/gh/AstrBotDevs/AstrBot_Plugins_Collection@main/plugin_cache_original.json")
+        for (u in urls.distinct()) {
+            val text = downloadMarket(u) ?: continue
+            parseAstrBotMarket(text).firstOrNull { it.name == name }?.let { return it }
+        }
+        return null
     }
 
     fun downloadText(url: String): String? {
@@ -597,7 +674,11 @@ object PluginConverter {
             }
         }
         val name = meta.shownName.ifBlank { "转换的插件" }
-        val id = slug(name).ifBlank { "converted_plugin" }
+        // 1.7.316：id 优先用包体名（metadata name，如 astrbot_plugin_memory_companion）。
+        // 旧版直接 slug(中文展示名) → 空 → 所有中文名插件都落到 converted_plugin：
+        // 多个插件互相覆盖，且 WebUI/API 无法把 id 映射回 Python 目录
+        // （「我会牢牢记住你」ZIP 安装后没有「Web 界面」入口的根因）。
+        val id = slug(meta.name).ifBlank { slug(name) }.ifBlank { "converted_plugin" }
         // 发图/拉图：判定是否为“图片类”插件（抽到直链 或 源码命中图片关键词）。
         // 命中则预填 imageUrl 配置项（把全部抽取到的直链一行一个塞进去，不限数量），并把插件输出为 image 型，
         // 这样安装后命令可正常调用：Lite 会随机下载其中一张直链并以图片消息发出。
@@ -1201,6 +1282,14 @@ object PluginConverter {
             key.contains("secret", true) ||
             key.contains("password", true) ||
             key.contains("token", true)
+        val ft = v.optJSONArray("file_types")
+        val fileTypes = if (ft != null) {
+            (0 until ft.length()).mapNotNull { i ->
+                ft.optString(i).trim().removePrefix(".").lowercase().takeIf { it.isNotBlank() }
+            }
+        } else {
+            emptyList()
+        }
         // 按官方类型映射到 Lite 控件类型（1.7.87 类型化转换）
         val (ftype, defaultStr) = when {
             type == "bool" || type == "boolean" ->
@@ -1217,8 +1306,16 @@ object PluginConverter {
                 "select" to (defaultRaw?.toString() ?: options.first())
             type == "list" ->
                 "list" to (if (defaultRaw is JSONArray) defaultRaw.toString() else "[]")
-            // dict / template_list / file / 空 object → 结构化 JSON 降级（容量与复杂度受控）
-            type == "object" || type == "dict" || type == "template_list" || type == "file" ->
+            // 文件路径列表（AstrBot file：多文件绝对路径数组）
+            type == "file" ->
+                "file" to (if (defaultRaw is JSONArray) defaultRaw.toString() else "[]")
+            // 目录/文件夹选择（插件用 string 存绝对路径时也识别）
+            type == "dir" || type == "folder" || type == "directory" ->
+                "path" to (defaultRaw?.toString() ?: "")
+            (type == "string" || type == "text") && isPathField(key, label) ->
+                "path" to (defaultRaw?.toString() ?: "")
+            // dict / template_list / 空 object → 结构化 JSON 降级（容量与复杂度受控）
+            type == "object" || type == "dict" || type == "template_list" ->
                 "json" to (defaultRaw?.toString() ?: "{}")
             type == "text" || v.has("editor_mode") ->
                 "text" to (defaultRaw?.toString() ?: "")
@@ -1226,8 +1323,14 @@ object PluginConverter {
         }
         val multiLine = ftype == "text" || (ftype == "string" && defaultStr.length > 40)
         meta.configFields.add(
-            PluginConfigField(key, label, defaultStr, secret, multiLine, ftype, options),
+            PluginConfigField(key, label, defaultStr, secret, multiLine, ftype, options, fileTypes),
         )
+    }
+
+    /** 字段名/说明里出现“目录/路径/文件夹”等关键词时，按路径选择器渲染（兼容参考文档目录类配置） */
+    private fun isPathField(key: String, label: String): Boolean {
+        val h = (key + " " + label).lowercase()
+        return listOf("目录", "文件夹", "路径", "dir", "folder", "path").any { h.contains(it) }
     }
 
     private fun detectTrigger(mainPy: String, log: MutableList<String>): String {
