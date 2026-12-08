@@ -105,10 +105,11 @@ $env:JAVA_HOME = "<你的 JDK17 路径>"
 |---|---|
 | Galgame助手 | 数据来自鲲 Galgame 论坛 `kungal.com`（开源项目 [kun-galgame-nuxt3](https://github.com/KUN1007/kun-galgame-nuxt3)，AGPL-3.0） |
 | 云播看番 | 播放源为邦宁云播 `video.isyour.love`；B 站解析参考 [bililidownloadtool](https://github.com/NANblogink/bilibilidownloadtool)（MIT） |
+| 联网搜索 | 插件代码本项目自研（MIT）；搜索结果来自 360 搜索 `so.com`、Bing `bing.com` / `cn.bing.com` 的公开搜索页与 RSS，未打包任何第三方源码或许可证 |
 | 网盘助手 | 搜索默认用 PanSou 公共实例（[fish2018/pansou](https://github.com/fish2018/pansou)，MIT，可自建）；直链行为参考 [LinkSwift](https://github.com/hmjz100/LinkSwift)（AGPL-3.0） |
 | 游戏资源助手 | 原数据源为 123资源库 `www.123zyk.com`；当前数据源未接入，功能不可用 |
 | 文生图 / TTS 语音合成 | 无内置服务，调用用户自行配置的 OpenAI 兼容接口 |
-| 帮助菜单 / 文本替换 / 过滤括号内容 / 过滤表情包 / 去除多余空行 | 纯本地处理，无外部依赖 |
+| 时间日期感知 / 帮助菜单 / 文本替换 / 过滤括号内容 / 过滤表情包 / 去除多余空行 | 纯本地处理，无外部依赖 |
 | 人格化 / 回复润色 | 已退役（人格化代码保留但不在清单展示，回复润色已移除） |
 
 完整归属与许可证说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

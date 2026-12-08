@@ -48,7 +48,9 @@ AstrBotLite 的「内置插件」由本项目自行实现（代码以 MIT 授权
 | 内置插件 | 实现归属 | 外部依赖 / 数据源 | 说明 |
 |---|---|---|---|
 | 帮助菜单 `help` | 本项目自研 | 无 | MIT |
+| 时间日期感知 `clock` | 本项目自研 | 无 | 读取本机日期 / 时间 / 星期 / 时区，纯本地处理 |
 | 网盘助手 `netdisk` | 本项目自研 | 搜索默认使用 PanSou 公共实例 `so.252035.xyz`（[fish2018/pansou](https://github.com/fish2018/pansou)，MIT，可配置自建）；直链获取行为参考 [LinkSwift 1.1.3](https://github.com/hmjz100/LinkSwift)（AGPL-3.0）；夸克 / UC / 123 网盘使用其网页端非官方接口 | 未包含 PanSou、LinkSwift 源码；网盘接口条款以各平台为准 |
+| 联网搜索 `websearch` | 本项目自研 | 搜索结果来自 360 搜索 `www.so.com` 与 Bing `www.bing.com` / `cn.bing.com` 的公开搜索页与 RSS；网页正文由本项目抓取解析 | 仅访问公开搜索接口，未打包任何第三方源码；搜索结果版权归原站点 |
 | 云播看番 `anime` | 本项目自研 | 播放源：邦宁云播 `video.isyour.love`（第三方聚合接口）；搜索与标题：Bilibili 公开接口；B 站解析逻辑参考 [bililidownloadtool 2.2.0](https://github.com/NANblogink/bilibilidownloadtool)（MIT） | 未包含上述项目源码 |
 | Galgame助手 `galgame` | 本项目自研 | 数据来自鲲 Galgame 论坛 `kungal.com` 的公开 API；论坛开源项目 [kun-galgame-nuxt3](https://github.com/KUN1007/kun-galgame-nuxt3)（AGPL-3.0） | 仅调用公开接口，未包含论坛源码 |
 | 游戏资源助手 `game` | 本项目自研 | 原设计数据源为 123资源库 `www.123zyk.com`（第三方站点）；当前数据源未接入，功能不可用 | 不伪造任何站点地址或直链 |
