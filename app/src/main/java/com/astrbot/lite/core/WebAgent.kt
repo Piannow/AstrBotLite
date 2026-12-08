@@ -96,7 +96,8 @@ object WebAgent {
         .put(
             tool(
                 "web_fetch",
-                "快速读取指定网页的纯文本（不执行 JS）。页面是静态的、只需要文字时用它。",
+                "首选。快速读取指定网页的纯文本（不走浏览器渲染，自带直连加速，能访问 GitHub/Steam 等直连慢的站点）。" +
+                    "静态页面、只需文字/标题/链接信息时，优先用它，比 web_open 快且稳定。",
                 "url",
                 "完整网址，以 http:// 或 https:// 开头",
             ),
@@ -105,7 +106,7 @@ object WebAgent {
             tool(
                 "web_open",
                 "用无头浏览器打开网页：不加载图片/视频，保留文字、链接、按钮、输入框，返回可交互元素编号。" +
-                    "需要点击、翻页、站内搜索、进入详情页时用它。",
+                    "仅在需要点击、翻页、站内搜索、进入详情页时用它；只读取页面文字/标题/链接时优先用 web_fetch（更快更稳）。",
                 "url",
                 "完整网址，以 http:// 或 https:// 开头",
             ),
@@ -459,7 +460,17 @@ object WebAgent {
             val o = JSONObject(tc.arguments.ifBlank { "{}" })
             o.keys().forEach { k -> args[k] = o.optString(k) }
         }
-        return Call(tc.id, tc.name, args)
+        // 1.7.415：个别网关把 name 序列化成 "null" 或漏掉，按参数推断工具类型兜底
+        var name = tc.name
+        if (name.isNullOrBlank() || name == "null") {
+            name = when {
+                args.containsKey("query") -> "web_search"
+                args.containsKey("url") -> "web_fetch"
+                args.containsKey("index") && args.containsKey("link") -> "web_open"
+                else -> name
+            }
+        }
+        return Call(tc.id, name, args)
     }
 
     /** 同一轮里的多个调用并行执行；命中缓存的调用直接复用结果。

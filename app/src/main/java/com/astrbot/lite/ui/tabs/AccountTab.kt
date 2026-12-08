@@ -582,30 +582,29 @@ class AccountTab(private val act: Activity) : LinearLayout(act) {
                 act.startActivity(i)
             },
         )
-        if (AccountManager.loadAll().size > 1) {
-            items.add(
-                "删除此账号" to {
-                    AlertDialog.Builder(act)
-                        .setTitle("删除账号")
-                        .setMessage("确定删除「" + acc.name + "」吗？此操作不可撤销。")
-                        .setPositiveButton("删除") { _, _ ->
-                            // 修复：先停服务（失败不阻断删除），再检查 remove 返回值
-                            try {
-                                BotService.startAccount(act, acc.id, false)
-                            } catch (_: Throwable) {}
-                            val ok = AccountManager.remove(acc.id)
-                            if (ok) {
-                                updateCards()
-                                Toast.makeText(act, "已删除「" + acc.name + "」", Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(act, "删除失败：账号不存在或为唯一账号", Toast.LENGTH_LONG).show()
-                            }
+        // 1.7.413：删除入口始终显示，允许删除唯一账号（删空后可用「+」重新添加）
+        items.add(
+            "删除此账号" to {
+                AlertDialog.Builder(act)
+                    .setTitle("删除账号")
+                    .setMessage("确定删除「" + acc.name + "」吗？此操作不可撤销。")
+                    .setPositiveButton("删除") { _, _ ->
+                        // 先停服务（失败不阻断删除），再检查 remove 返回值
+                        try {
+                            BotService.startAccount(act, acc.id, false)
+                        } catch (_: Throwable) {}
+                        val ok = AccountManager.remove(acc.id)
+                        if (ok) {
+                            updateCards()
+                            Toast.makeText(act, "已删除「" + acc.name + "」", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(act, "删除失败：账号不存在", Toast.LENGTH_LONG).show()
                         }
-                        .setNegativeButton("取消", null)
-                        .show()
-                },
-            )
-        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            },
+        )
         showActionSheet(acc.name, items)
     }
 

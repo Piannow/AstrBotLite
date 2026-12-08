@@ -136,14 +136,14 @@ object AccountManager {
         return a
     }
 
-    /** 删除账号（不能删激活中且唯一的账号） */
+    /** 删除账号（1.7.413：允许删除唯一账号，删空后可通过「+」重新添加） */
     fun remove(id: String): Boolean {
         val list = loadAll().toMutableList()
-        if (list.size <= 1) return false
         val idx = list.indexOfFirst { it.id == id }
         if (idx < 0) return false
         list.removeAt(idx)
-        if (activeAccountId == id) activeAccountId = list.first().id
+        // 删的是当前激活账号 → 切到剩余第一个；没有剩余则置空（add() 里 wasEmpty 会自动激活新账号）
+        if (activeAccountId == id) activeAccountId = list.firstOrNull()?.id ?: ""
         persistList(list, activeAccountId)
         Logs.info("[账号] 删除 $id，剩余 ${list.size} 个")
         return true

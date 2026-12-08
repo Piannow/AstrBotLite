@@ -38,6 +38,8 @@ object WebSearch {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
+        // 1.7.416：github / steam 等直连慢的域名走内置可达 IP 池，直接解析连接
+        .dns(DnsOverride)
         .build()
 
     private val blockTags = setOf(

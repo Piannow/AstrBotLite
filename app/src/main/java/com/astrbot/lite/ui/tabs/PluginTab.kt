@@ -41,7 +41,6 @@ import com.astrbot.lite.core.PluginConverter
 import com.astrbot.lite.core.PluginInfo
 import com.astrbot.lite.core.PluginManager
 import com.astrbot.lite.core.PythonRuntime
-import com.astrbot.lite.core.TRIGGER_NAMES
 import com.astrbot.lite.service.BotService
 import com.astrbot.lite.ui.DpadFocus
 import com.astrbot.lite.ui.FileBrowserActivity
@@ -513,7 +512,8 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             }
         }
         if (p.id != "help" && p.type != "python" && !PythonRuntime.hasPlugin(p.id)) {
-            actions.add("触发方式" to { showTriggerDialog(p) })
+            // 1.7.414：移除「触发方式」菜单入口（用户反馈不需要在 Lite 市场设置触发方式）
+            // actions.add("触发方式" to { showTriggerDialog(p) })
         }
         actions.add("文档" to { showPluginDoc(p) })
         if (p.id == "netdisk") {
@@ -1643,40 +1643,6 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         dlg.show()
     }
 
-    private fun showTriggerDialog(p: PluginInfo) {
-        val items = TRIGGER_NAMES.values.toList()
-        val keys = TRIGGER_NAMES.keys.toList()
-        val labels = items.mapIndexed { i, name ->
-            (if (keys[i] == p.trigger) "✓ " else "\u3000") + name
-        }
-        val dlg = AlertDialog.Builder(context)
-            .setTitle("触发方式")
-            .setSingleChoiceItems(
-                labels.toTypedArray(),
-                maxOf(keys.indexOf(p.trigger), 0),
-            ) { d, which ->
-                PluginManager.setTrigger(p.id, keys[which])
-                d.dismiss()
-                refresh()
-            }
-            .setNegativeButton("取消", null)
-            .create()
-        dlg.setOnShowListener {
-            dlg.listView?.apply {
-                isFocusable = true
-                isFocusableInTouchMode = true
-                requestFocus()
-            }
-            dlg.getButton(AlertDialog.BUTTON_NEGATIVE)?.apply {
-                isFocusable = true
-                isFocusableInTouchMode = true
-                stateListAnimator = null
-                DpadFocus.highlight(this)
-            }
-        }
-        dlg.show()
-    }
-
     private fun showPluginDoc(p: PluginInfo) {
         val doc = p.doc.ifBlank { "暂无文档" }
         val dlg = AlertDialog.Builder(context)
@@ -1963,12 +1929,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
             val col = LinearLayout(context).apply { orientation = VERTICAL }
             col.addView(
                 TextView(context).apply {
-                    text = "${p.name} v${p.version}  ${if (p.enabled) "\uD83D\uDFE2" else "\u26AA"}  " +
-                        if (p.type == "python" || PythonRuntime.hasPlugin(p.id)) {
-                            "触发方式：插件自定义"
-                        } else {
-                            TRIGGER_NAMES[p.trigger] ?: p.trigger
-                        }
+                    text = "${p.name} v${p.version}  ${if (p.enabled) "\uD83D\uDFE2" else "\u26AA"}"
                     textSize = 12f
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
                     setTextColor(color(R.color.textMain))

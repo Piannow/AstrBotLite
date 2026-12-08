@@ -515,10 +515,12 @@ object ChatEngine {
                     val idx = tc.optInt("index", j)
                     val slot = slots.getOrPut(idx) { CallSlot() }
                     val id = tc.optString("id", "")
-                    if (id.isNotBlank()) slot.id = id
+                    // 1.7.417：个别网关把 id 序列化成字面 "null"，视同缺失，让 toToolCalls 兜底生成唯一 id
+                    if (id.isNotBlank() && id != "null") slot.id = id
                     val fn = tc.optJSONObject("function") ?: continue
                     val name = fn.optString("name", "")
-                    if (name.isNotBlank()) slot.name = name
+                    // 1.7.415：个别网关把 function.name 序列化成字面 "null"（如 AMD 网关），跳过避免当成未知工具
+                    if (name.isNotBlank() && name != "null") slot.name = name
                     val args = fn.optString("arguments", "")
                     if (args.isNotEmpty()) {
                         // 正常网关发分片；个别网关每帧发完整快照——已收齐一个对象又收到 "{" 开头时按新快照处理
@@ -560,10 +562,13 @@ object ChatEngine {
                 val tc = tcs.optJSONObject(j) ?: continue
                 val fn = tc.optJSONObject("function") ?: continue
                 val name = fn.optString("name", "")
-                if (name.isBlank()) continue
+                // 1.7.415：个别网关把 function.name 序列化成字面 "null"，同样视为无效
+                if (name.isBlank() || name == "null") continue
                 calls.add(
                     ToolCall(
-                        id = tc.optString("id", "").ifBlank { "call_${name}_${System.nanoTime()}" },
+                        // 1.7.417：个别网关把 id 也序列化成字面 "null"，与空白一样生成唯一兜底 id
+                        id = tc.optString("id", "").takeUnless { it.isBlank() || it == "null" }
+                            ?: "call_${name}_${System.nanoTime()}",
                         name = name,
                         arguments = fn.optString("arguments", "").ifBlank { "{}" },
                     ),
