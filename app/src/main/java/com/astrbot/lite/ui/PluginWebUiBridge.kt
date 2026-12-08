@@ -723,38 +723,46 @@ object PluginWebUiBridge {
         ) { m ->
             m.value.replaceFirst("<script", """<script type="text/plain" data-lazy="1"""")
         }
-        // ③ viewport 按屏幕宽度适配（1.7.386）：
-        //    电视/平板宽屏：保持 1280 桌面基准，配合 WebView 缩放完整可见；
-        //    手机（含竖屏与窄横屏 <600dp）：改 device-width，让页面按手机宽度重排，
-        //    而不是把 1280 的 PC 布局整体缩小到中间、两边大片空白、文字不可读。
-        val narrow = try {
-            val ctx = com.astrbot.lite.core.Storage.appContext
-            ctx != null && ScreenUtil.isNarrow(ctx)
-        } catch (_: Throwable) {
-            false
-        }
-        val viewport = if (narrow) "width=device-width, initial-scale=1" else "width=1280, initial-scale=1"
-        processed = processed.replace(
-            Regex("""(<meta[^>]*name=["']viewport["'][^>]*content=["'])[^"']*""", RegexOption.IGNORE_CASE),
-            "$1$viewport",
-        )
-        // 没有 viewport meta 的页面补一个，否则手机 WebView 默认按桌面 980px 渲染
-        if (!Regex("""<meta[^>]*name=["']viewport["']""", RegexOption.IGNORE_CASE).containsMatchIn(processed)) {
-            processed = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE).replaceFirst(
-                processed,
-                "<head><meta name=\"viewport\" content=\"$viewport\">",
+        // ③ viewport / 窄屏样式：1.7.405 起由「插件转换」在 WebConverter.adaptHtml 中烘焙；
+        //    这里只对没有适配标记的旧页面（转换前安装/外部 Web 根）做运行时兜底，
+        //    不再每次加载都直接改写插件页面。
+        val preAdapted = html.contains(com.astrbot.lite.core.WebConverter.ADAPT_MARKER)
+        if (!preAdapted) {
+            val narrow = try {
+                val ctx = com.astrbot.lite.core.Storage.appContext
+                ctx != null && ScreenUtil.isNarrow(ctx)
+            } catch (_: Throwable) {
+                false
+            }
+            val viewport = if (narrow) "width=device-width, initial-scale=1" else "width=1280, initial-scale=1"
+            processed = processed.replace(
+                Regex("""(<meta[^>]*name=["']viewport["'][^>]*content=["'])[^"']*""", RegexOption.IGNORE_CASE),
+                "$1$viewport",
             )
+            // 没有 viewport meta 的页面补一个，否则手机 WebView 默认按桌面 980px 渲染
+            if (!Regex("""<meta[^>]*name=["']viewport["']""", RegexOption.IGNORE_CASE).containsMatchIn(processed)) {
+                processed = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE).replaceFirst(
+                    processed,
+                    "<head><meta name=\"viewport\" content=\"$viewport\">",
+                )
+            }
         }
         val noModule = processed
-        val style = "<style>*:focus{outline:none!important;-webkit-tap-highlight-color:transparent;}" +
-            "button:focus,a:focus,[tabindex]:focus{outline:none!important;}" +
+        // 静态样式（去焦点环/窄屏防溢出）已随转换烘焙时不再重复注入；DPad 焦点样式始终由运行时提供
+        val staticStyle = if (preAdapted) {
+            ""
+        } else {
+            "*:focus{outline:none!important;-webkit-tap-highlight-color:transparent;}" +
+                "button:focus,a:focus,[tabindex]:focus{outline:none!important;}" +
+                // 手机窄屏：即使插件 CSS 写死了固定像素宽度，也强制图片/表格不撑破视口
+                "@media (max-width:600px){html,body{max-width:100%!important;overflow-x:hidden!important;}" +
+                "img,video{max-width:100%!important;height:auto!important;}" +
+                "table{max-width:100%!important;display:block;overflow-x:auto!important;}}"
+        }
+        val style = "<style>" + staticStyle +
             // TV/DPad 焦点样式（1.7.111 焦点方案）：仅遥控器导航时由 JS 加 __dpad_focus 类——
             // 触摸设备永不出现（保持之前的触摸零残留），遥控器有醒目橙色焦点框
-            ".__dpad_focus{outline:3px solid #FF9800 !important;outline-offset:1px;position:relative;z-index:9999;}" +
-            // 手机窄屏：即使插件 CSS 写死了固定像素宽度，也强制图片/表格不撑破视口
-            "@media (max-width:600px){html,body{max-width:100%!important;overflow-x:hidden!important;}" +
-            "img,video{max-width:100%!important;height:auto!important;}" +
-            "table{max-width:100%!important;display:block;overflow-x:auto!important;}}</style>"
+            ".__dpad_focus{outline:3px solid #FF9800 !important;outline-offset:1px;position:relative;z-index:9999;}</style>"
         val dpadNav = """<script>(function(){
   // DPad/遥控器网页导航（1.7.111 焦点方案）：首个遥控器按键后进入焦点模式——
   // 方向键在可交互元素间移动橙色焦点、确认键触发点击；触摸操作始终不显示焦点环。

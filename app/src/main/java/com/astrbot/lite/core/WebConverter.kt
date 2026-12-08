@@ -12,14 +12,26 @@ import java.util.concurrent.TimeUnit
  * `apy/{id}/_web_cache/`，生成 manifest.json 映射；WebView 加载时按 manifest 把外链
  * 重写为本地虚拟路径 → 页面完全离线、可交互（不依赖 https 网络）。
  *
+ * 1.7.405：**Web 适配改为转换期产物**——转换时在 `_web_cache/adapted/` 下生成适配后的页面副本
+ * （viewport 统一 device-width、注入窄屏防溢出样式、去触摸焦点环、外链改本地路径），
+ * 插件原文件一律不动；WebView 优先读取适配副本。运行时 inject 只保留动态部分
+ * （模块转译加载器、bridge 注入、DPad 导航）。
+ *
  * 容量控制（用户要求"别太离谱"）：
  *  - 单文件 ≤ 2MB、累计总量 ≤ 12MB、外链候选 ≤ 40 个、HTML/CSS 扫描文件 ≤ 60 个；
- *  - 只存"映射清单 + 下载的资源"，不复制页面本体、不改原文件；
+ *  - 只存"映射清单 + 下载的资源 + 适配副本"，不复制页面原文件、不改原文件；
  *  - 下载失败静默跳过（页面对应功能降级，安装不失败）。
  */
 object WebConverter {
 
-    private const val CACHE_DIR = "_web_cache"
+    const val CACHE_DIR = "_web_cache"
+
+    /** 转换期生成的适配页面副本目录（相对插件根） */
+    const val ADAPT_DIR = "adapted"
+
+    /** 适配标记：页面已由转换链路适配，运行时不再重复注入静态样式 */
+    const val ADAPT_MARKER = "<!--astrlite-web-adapted:1-->"
+
     private const val MAX_FILE_BYTES = 2L * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 12L * 1024 * 1024
     private const val MAX_CANDIDATES = 40
@@ -49,20 +61,32 @@ object WebConverter {
             .build()
     }
 
-    /** web 视图根探测（对齐 PythonRuntime.pythonPluginWebRoot 的目录命名） */
+    /** web 视图根探测：优先带 index.html 的目录（与 PythonRuntime.pythonPluginWebRoot 对齐），
+     *  避免插件同时存在 views/ 与 pages/ 时选错目录、导致适配产物与 WebView 实际打开的页面不一致。
+     *  适配副本统一键控为「插件根相对路径」（_web_cache/adapted/{webRoot相对段}/{页面相对webRoot路径}），
+     *  与 LocalWebServer.serveStatic 的 readAdapted(root, relFinal) 完全同基准。 */
     private fun findWebRoot(apyDir: File): File? {
-        for (n in listOf("views", "pages", "webui", "ui", "web")) {
-            val d = File(apyDir, n)
-            if (d.isDirectory) return d
+        // 必须与 PythonRuntime.pythonPluginWebRoot 的 resolve() 逐行一致：
+        // ① 只取第一个存在的命名目录；② index.html 直在则返回该目录；
+        // ③ 恰有一个子目录含 index.html → 返回**子目录**（如 pages/陪伴小屋）；
+        // ④ 多个子目录 → 返回父目录（由 UI 弹"选择视图"）。
+        // 1.7.407 修复：旧版 hasIndexDeep 返回的是父目录（pages），与 WebView 实际打开的
+        // pages/陪伴小屋 不一致，导致适配副本写错层级、安装期产物读不到。
+        val names = listOf("views", "pages", "webui", "ui", "web")
+        fun resolve(base: File): File? {
+            val dir = names.firstOrNull { File(base, it).isDirectory }?.let { File(base, it) } ?: return null
+            if (File(dir, "index.html").isFile) return dir
+            val subs = dir.listFiles()?.filter {
+                it.isDirectory && File(it, "index.html").isFile && !it.name.startsWith(".")
+            }.orEmpty()
+            if (subs.size == 1) return subs[0]
+            if (subs.size > 1) return dir
+            return null
         }
-        // zip 带顶层目录的回退：一层子目录内
+        resolve(apyDir)?.let { return it }
+        // zip 带顶层目录的回退：一层子目录内（与 pythonPluginWebRoot ② 一致）
         apyDir.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }?.sortedBy { it.name }
-            ?.forEach { c ->
-                for (n in listOf("views", "pages", "webui", "ui", "web")) {
-                    val d = File(c, n)
-                    if (d.isDirectory) return d
-                }
-            }
+            ?.forEach { c -> resolve(c)?.let { return it } }
         return null
     }
 
@@ -136,9 +160,14 @@ object WebConverter {
         val urls = candidates.take(MAX_CANDIDATES).toList()
         if (urls.isEmpty()) {
             // 无外链：仍写空 manifest（标记"已转换完成"），并返回页面清单
-            val meta = JSONObject().put("pages", JSONArray(pages)).put("offline", JSONObject().put("ok", 0).put("total", 0))
+            val adapted = adaptPages(apyDir, webRoot, emptyMap())
+            Logs.info("[Web转换] ${apyDir.name}：检测到 Web 视图，适配 $adapted 个页面（无外链，无需离线化）")
+            val meta = JSONObject()
+                .put("pages", JSONArray(pages))
+                .put("adapted", adapted)
+                .put("offline", JSONObject().put("ok", 0).put("total", 0))
             writeManifest(apyDir, emptyMap(), meta)
-            onProgress("Web 转换完成（无需下载离线资源）", 1, 1)
+            onProgress("Web 转换完成（适配 $adapted 个页面，无需下载离线资源）", 1, 1)
             return meta
         }
 
@@ -186,17 +215,160 @@ object WebConverter {
             }
         }
 
-        // ④ manifest + 元数据
+        // ④ manifest + 元数据（含转换期生成的页面适配副本）
+        onProgress("Web 适配：生成页面副本…", urls.size, maxOf(urls.size, 1))
+        val adapted = adaptPages(apyDir, webRoot, map)
         val offline = JSONObject()
             .put("ok", map.size)
             .put("total", urls.size)
             .put("skipped", skipped)
             .put("bytes", totalBytes)
-        val meta = JSONObject().put("pages", JSONArray(pages)).put("offline", offline)
+        val meta = JSONObject()
+            .put("pages", JSONArray(pages))
+            .put("adapted", adapted)
+            .put("offline", offline)
         writeManifest(apyDir, map, meta)
-        Logs.info("[Web转换] ${apyDir.name}：${map.size}/${urls.size} 外链已离线化（${totalBytes / 1024}KB，页面 ${pages.size} 个）")
-        onProgress("Web 离线转换完成（${map.size}/${urls.size} 资源已缓存）", urls.size, urls.size)
+        Logs.info("[Web转换] ${apyDir.name}：${map.size}/${urls.size} 外链已离线化（${totalBytes / 1024}KB，页面 ${pages.size} 个，适配 ${adapted} 个）")
+        onProgress("Web 离线转换完成（${map.size}/${urls.size} 资源已缓存，适配 $adapted 个页面）", urls.size, urls.size)
         return meta
+    }
+
+    /**
+     * 1.7.405：转换期生成 Web 适配副本（不改插件原文件）——
+     * 对 web 根下每个 HTML 生成 `_web_cache/adapted/{相对插件根路径}`：
+     * viewport 统一 device-width、注入窄屏防溢出/去焦点环静态样式、外链改写为本地缓存。
+     * relPath 基准 = 插件根（与 [readAdapted] 的 relPath 参数、serveStatic 的 relFinal 同基准）。
+     * 返回生成的页面数。
+     */
+    private fun adaptPages(apyDir: File, webRoot: File, manifest: Map<String, String>): Int {
+        val outRoot = File(File(apyDir, CACHE_DIR), ADAPT_DIR)
+        try {
+            outRoot.deleteRecursively()
+        } catch (_: Exception) {
+        }
+        var count = 0
+        val relRoot = try {
+            webRoot.relativeTo(apyDir).path
+        } catch (_: Exception) {
+            ""
+        }
+        val pages = try {
+            webRoot.walkTopDown()
+                .filter { it.isFile && (it.name.endsWith(".html", true) || it.name.endsWith(".htm", true)) }
+                .take(MAX_SCAN_FILES)
+                .toList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        for (f in pages) {
+            try {
+                val html = f.readText(Charsets.UTF_8)
+                val relInner = try {
+                    f.relativeTo(webRoot).path
+                } catch (_: Exception) {
+                    f.name
+                }
+                val rel = if (relRoot.isBlank()) relInner else File(relRoot, relInner).path
+                val target = File(outRoot, rel)
+                target.parentFile?.mkdirs()
+                target.writeText(adaptHtml(html, manifest), Charsets.UTF_8)
+                count++
+            } catch (e: Exception) {
+                Logs.warn("[Web转换] 页面适配失败 ${f.name}: ${e.message}")
+            }
+        }
+        return count
+    }
+
+    /**
+     * 单页静态适配（转换期执行；运行时 inject 检测到 [ADAPT_MARKER] 会跳过重复注入）：
+     * ① viewport 统一 width=device-width（手机按屏宽重排；宽屏也按窗口宽度渲染）；
+     * ② 注入静态样式：去触摸焦点环/橙色高亮、窄屏下图片/表格/页面防横向溢出；
+     * ③ 外链按 manifest 改写为本地虚拟路径（离线）。
+     */
+    fun adaptHtml(html: String, manifest: Map<String, String> = emptyMap()): String {
+        if (html.contains(ADAPT_MARKER)) return html
+        var out = rewrite(html, manifest)
+        val vp = "width=device-width, initial-scale=1"
+        out = Regex(
+            """(<meta[^>]*name=["']viewport["'][^>]*content=["'])[^"']*""",
+            RegexOption.IGNORE_CASE,
+        ).replace(out, "$1$vp")
+        if (!Regex("""<meta[^>]*name=["']viewport["']""", RegexOption.IGNORE_CASE).containsMatchIn(out)) {
+            out = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE).replaceFirst(
+                out,
+                "<head><meta name=\"viewport\" content=\"$vp\">",
+            )
+        }
+        val style = "<style>*:focus{outline:none!important;-webkit-tap-highlight-color:transparent;}" +
+            "button:focus,a:focus,[tabindex]:focus{outline:none!important;}" +
+            "@media (max-width:600px){html,body{max-width:100%!important;overflow-x:hidden!important;}" +
+            "img,video{max-width:100%!important;height:auto!important;}" +
+            "table{max-width:100%!important;display:block;overflow-x:auto!important;}}</style>"
+        val head = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE).find(out)
+        out = if (head != null) {
+            out.substring(0, head.range.last + 1) + ADAPT_MARKER + style + out.substring(head.range.last + 1)
+        } else {
+            ADAPT_MARKER + style + out
+        }
+        return out
+    }
+
+    /** WebView 侧读取转换期生成的适配副本；源文件比副本新（插件更新）时返回 null，回退原文+运行时适配 */
+    fun readAdapted(pluginRoot: File, relPath: String): String? {
+        return try {
+            val adapted = File(File(File(pluginRoot, CACHE_DIR), ADAPT_DIR), relPath)
+            if (!adapted.isFile) return null
+            val src = File(pluginRoot, relPath)
+            if (src.isFile && src.lastModified() > adapted.lastModified()) return null
+            adapted.readText(Charsets.UTF_8)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private val adaptLock = Any()
+
+    /**
+     * 补转换（1.7.405）：老版本安装的插件没有适配副本，或插件文件被更新时，
+     * 在这里按转换规则重新生成 `_web_cache/adapted/`（同样不改插件原文件）。
+     * 供 WebView 打开页面时惰性调用；已有最新副本时直接返回。
+     */
+    fun ensureAdapted(pluginRoot: File): Boolean = synchronized(adaptLock) {
+        try {
+            val webRoot = findWebRoot(pluginRoot) ?: return false
+            val outRoot = File(File(pluginRoot, CACHE_DIR), ADAPT_DIR)
+            val relRoot = try {
+                webRoot.relativeTo(pluginRoot).path
+            } catch (_: Exception) {
+                ""
+            }
+            fun relOf(src: File): String {
+                val inner = try {
+                    src.relativeTo(webRoot).path
+                } catch (_: Exception) {
+                    src.name
+                }
+                return if (relRoot.isBlank()) inner else File(relRoot, inner).path
+            }
+            val stale = try {
+                !outRoot.isDirectory || webRoot.walkTopDown()
+                    .filter { it.isFile && (it.name.endsWith(".html", true) || it.name.endsWith(".htm", true)) }
+                    .any { src ->
+                        val copy = File(outRoot, relOf(src))
+                        !copy.isFile || src.lastModified() > copy.lastModified()
+                    }
+            } catch (_: Exception) {
+                true
+            }
+            if (!stale) return true
+            val n = adaptPages(pluginRoot, webRoot, loadManifest(pluginRoot))
+            if (n > 0) Logs.info("[Web转换] ${pluginRoot.name}：补生成 $n 个适配页面（转换期产物）")
+            n > 0
+        } catch (e: Exception) {
+            Logs.warn("[Web转换] 补转换失败: ${e.message}")
+            false
+        }
     }
 
     private fun writeManifest(apyDir: File, map: Map<String, String>, meta: JSONObject) {

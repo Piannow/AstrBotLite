@@ -60,7 +60,7 @@ class PluginWebUiActivity : Activity() {
     private val repeatHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val repeatRunnable = object : Runnable {
         override fun run() {
-            if (repeatDir == 0) return
+            if (repeatDir == 0 || focusOnExit) return
             val elapsed = android.os.SystemClock.uptimeMillis() - repeatStartAt
             val mult = when {
                 elapsed < 350 -> 1
@@ -68,24 +68,22 @@ class PluginWebUiActivity : Activity() {
                 elapsed < 1600 -> 3
                 else -> 4
             }
-            val step = ballStepPx * mult
-            val dx = when (repeatDir) {
-                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> -step
-                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> step
-                else -> 0
-            }
-            val dy = when (repeatDir) {
-                android.view.KeyEvent.KEYCODE_DPAD_UP -> -step
-                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> step
-                else -> 0
-            }
-            if (dx != 0 || dy != 0) moveBall(dx, dy)
+            handleDirection(repeatDir, mult)
             repeatHandler.postDelayed(this, 55)
         }
     }
 
     // E5c: 蓝球显隐（持久化）
     private var ballVisible: Boolean = true
+
+    /** 1.7.409：当前焦点是否在右上角退出按钮（false=蓝球模式） */
+    private var focusOnExit: Boolean = false
+
+    /** 退出按钮引用（标题栏创建时赋值；用于焦点态高亮） */
+    private var exitButtonRef: android.view.View? = null
+
+    /** 边缘滚动防抖时间戳 */
+    private var lastPageScrollAt: Long = 0L
 
     /** JS 桥异步执行器（1.7.207）：固定 2 条守护线程，替代旧版「每次调用 new Thread」 */
     private val bridgePool = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
@@ -273,16 +271,36 @@ class PluginWebUiActivity : Activity() {
         }
 
         val rootLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        // 顶部标题栏：左侧标题 + 右上角退出按钮（1.7.408）
+        val titleBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setBackgroundColor(0x1A202225.toInt())
+        }
         val tvTitle = TextView(this).apply {
             text = title ?: "插件网页"
             textSize = 16f
-            setPadding(16, 12, 16, 12)
-            setBackgroundColor(0x1A202225.toInt())
+            setTextColor(0xFFE8E8E8.toInt())
+            setPadding(16, 12, 8, 12)
         }
+        val btnExit = TextView(this).apply {
+            text = "退出"
+            textSize = 15f
+            setTextColor(0xFFFFFFFF.toInt())
+            setPadding(22, 12, 22, 12)
+            isFocusable = true
+            setOnClickListener { finish() }
+        }
+        titleBar.addView(
+            tvTitle,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        titleBar.addView(btnExit)
+        exitButtonRef = btnExit
         // E5：WebView 外套 FrameLayout（蓝球叠加在 WebView 之上）
         val contentFrame = FrameLayout(this)
         web = createWebView()
-        rootLayout.addView(tvTitle)
+        rootLayout.addView(titleBar)
         rootLayout.addView(
             contentFrame,
             LinearLayout.LayoutParams(
@@ -871,6 +889,131 @@ class PluginWebUiActivity : Activity() {
     private val saveRunnable = Runnable { saveBallPrefs() }
 
     /**
+     * 1.7.409：方向键一步。
+     * - 焦点在退出按钮：只有 DOWN 切回蓝球（并消费），其余方向不处理；
+     * - 蓝球模式：先移动蓝球；已到对应边缘仍继续按同方向 → 让 WebView 滚动一页；
+     * - 蓝球向上到顶且网页也已在顶部 → 焦点切到退出按钮。
+     */
+    private fun handleDirection(kc: Int, mult: Int = 1) {
+        if (focusOnExit) {
+            if (kc == android.view.KeyEvent.KEYCODE_DPAD_DOWN) setFocusOnExit(false)
+            return
+        }
+        val f = ballFrame
+        val v = ballView
+        val wv = web
+        if (f == null || v == null || wv == null) return
+        if (ballX < 0 || ballY < 0) ensureBallPosition()
+        val step = ballStepPx * mult
+        val dx = when (kc) {
+            android.view.KeyEvent.KEYCODE_DPAD_LEFT -> -step
+            android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> step
+            else -> 0
+        }
+        val dy = when (kc) {
+            android.view.KeyEvent.KEYCODE_DPAD_UP -> -step
+            android.view.KeyEvent.KEYCODE_DPAD_DOWN -> step
+            else -> 0
+        }
+        moveBall(dx, dy)
+        // 1.7.412：只要球贴在该方向边缘就滚动（去掉 before 位置比较——
+        // 球贴边后再按已不再移动，before==ball 会让右/下边缘永远判定失败，
+        // 导致长按只滚一下就停，必须上一下再下两下才触发）。四方向统一。
+        val atLeft = ballX == 0
+        val atRight = f.width - v.width > 0 && ballX == f.width - v.width
+        val atTop = ballY == 0
+        val atBottom = f.height - v.height > 0 && ballY == f.height - v.height
+
+        val edgeHit = when (kc) {
+            android.view.KeyEvent.KEYCODE_DPAD_UP -> atTop
+            android.view.KeyEvent.KEYCODE_DPAD_DOWN -> atBottom
+            android.view.KeyEvent.KEYCODE_DPAD_LEFT -> atLeft
+            android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> atRight
+            else -> false
+        }
+        // 向上且蓝球已在顶：尝试翻页；JS 回报"页面无法再上滚"时焦点切到退出按钮
+        if (kc == android.view.KeyEvent.KEYCODE_DPAD_UP && ballY == 0) {
+            scrollPage(wv, kc) { didScroll ->
+                if (!didScroll) setFocusOnExit(true)
+            }
+        } else if (edgeHit) {
+            // 其余方向到达边缘仍继续按 → 滚动页面一页
+            scrollPage(wv, kc, null)
+        }
+    }
+
+    /**
+     * WebView 页面小步滚动（约 56dp/次，长按由 repeat 连续调用实现持续平滑滚动）。
+     * 用 JS 判断网页**真实**滚动位置，不依赖 WebView.canScrollVertically（后者常恒为 false，
+     * 会导致误判"到顶"）。[done] 回报本次是否真的发生了滚动（true=滚了；false=页面已到该方向尽头）。
+     */
+    private fun scrollPage(
+        wv: android.webkit.WebView,
+        kc: Int,
+        done: ((Boolean) -> Unit)? = null,
+    ) {
+        lastPageScrollAt = android.os.SystemClock.uptimeMillis()
+        val vertical = kc == android.view.KeyEvent.KEYCODE_DPAD_UP ||
+            kc == android.view.KeyEvent.KEYCODE_DPAD_DOWN
+        val sign = when (kc) {
+            android.view.KeyEvent.KEYCODE_DPAD_UP -> -1
+            android.view.KeyEvent.KEYCODE_DPAD_DOWN -> 1
+            android.view.KeyEvent.KEYCODE_DPAD_LEFT -> -1
+            else -> 1
+        }
+        // 1.7.411：小步缓慢滚动（约 56dp），长按由 DPad repeat 连续调用即可平滑持续滚
+        val step = (56 * resources.displayMetrics.density).toInt()
+        val js = """
+            (function(){
+              var el = document.scrollingElement || document.documentElement || document.body || {};
+              var pos = function(){ return ${if (vertical) "(window.scrollY || el.scrollTop || 0)" else "(window.scrollX || el.scrollLeft || 0)"}; };
+              var before = pos();
+              var delta = $sign * $step;
+              if ($vertical) window.scrollBy(0, delta); else window.scrollBy(delta, 0);
+              if (Math.abs(pos() - before) < 1) {
+                if ($vertical) el.scrollTop = Math.max(0, (el.scrollTop||0) + delta);
+                else el.scrollLeft = Math.max(0, (el.scrollLeft||0) + delta);
+              }
+              return (Math.abs(pos() - before) >= 1) ? '1' : '0';
+            })()
+        """.trimIndent()
+        wv.evaluateJavascript(js) { r -> done?.invoke(r == "1") }
+    }
+
+    /**
+     * 切换焦点态：退出按钮高亮/取消高亮。
+     * 1.7.410：焦点到退出按钮时隐藏蓝球（视觉上"焦点从蓝球转移"），
+     * 返回蓝球模式时恢复显示；同时清掉蓝球的 DPad 重复定时器，
+     * 避免焦点已切走但长按仍继续移动/变色。
+     */
+    private fun setFocusOnExit(on: Boolean) {
+        if (focusOnExit == on) return
+        focusOnExit = on
+        // 停掉蓝球方向重复，避免残留
+        repeatDir = 0
+        repeatHandler.removeCallbacks(repeatRunnable)
+        // 蓝球显隐：焦点在退出按钮时隐藏，回蓝球时恢复
+        ballView?.visibility = if (on) android.view.View.INVISIBLE
+            else if (ballVisible) android.view.View.VISIBLE else android.view.View.INVISIBLE
+        exitButtonRef?.let { btn ->
+            if (on) {
+                btn.background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    setColor(0x33FFFFFF.toInt())
+                    cornerRadius = 8f * resources.displayMetrics.density
+                }
+                btn.isSelected = true
+                btn.requestFocus()
+            } else {
+                btn.background = null
+                btn.isSelected = false
+                btn.clearFocus()
+            }
+        }
+        if (!on) web?.let { ballView?.requestFocus() }
+    }
+
+    /**
      * 在蓝球中心合成一次点击：计算蓝球中心相对 WebView 的坐标，
      * 依次 dispatch DOWN → UP（间隔 60ms，模拟真实点击）。
      */
@@ -1107,21 +1250,16 @@ class PluginWebUiActivity : Activity() {
                     android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
                     -> {
                         if (isDown) {
+                            // 焦点在退出按钮时：一律消费方向键（绝不放行给系统，
+                            // 否则系统焦点导航会让退出按钮变色/乱跳）。DOWN/左右/上 都回蓝球。
+                            if (focusOnExit) {
+                                setFocusOnExit(false)
+                                return true
+                            }
                             // E5b: 按下立即走一步，同时启动自定义重复定时器
                             repeatDir = kc
                             repeatStartAt = android.os.SystemClock.uptimeMillis()
-                            val step = ballStepPx
-                            val dx = when (kc) {
-                                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> -step
-                                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> step
-                                else -> 0
-                            }
-                            val dy = when (kc) {
-                                android.view.KeyEvent.KEYCODE_DPAD_UP -> -step
-                                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> step
-                                else -> 0
-                            }
-                            if (dx != 0 || dy != 0) moveBall(dx, dy)
+                            handleDirection(kc)
                             repeatHandler.removeCallbacks(repeatRunnable)
                             repeatHandler.postDelayed(repeatRunnable, 350)
                         } else if (isUp) {
@@ -1135,7 +1273,12 @@ class PluginWebUiActivity : Activity() {
                     android.view.KeyEvent.KEYCODE_ENTER,
                     -> {
                         if (isUp) {
-                            dispatchTouchAtBall()
+                            if (focusOnExit) {
+                                // 焦点在退出按钮：确定键触发退出
+                                exitButtonRef?.performClick()
+                            } else {
+                                dispatchTouchAtBall()
+                            }
                         }
                         return true
                     }

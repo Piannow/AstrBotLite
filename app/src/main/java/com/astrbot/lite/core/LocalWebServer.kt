@@ -630,7 +630,14 @@ object LocalWebServer {
         }
         when {
             ext == "html" || ext == "htm" -> {
-                var html = f.readText(Charsets.UTF_8)
+                // 1.7.405：优先使用「插件转换期」生成的适配副本（viewport/窄屏样式已烘焙）；
+                // 副本缺失（老版本安装）时补一次转换；仍失败才回退原文 + 运行时兜底适配。
+                var html = WebConverter.readAdapted(root, relFinal) ?: run {
+                    val copy = java.io.File(java.io.File(java.io.File(root, WebConverter.CACHE_DIR), WebConverter.ADAPT_DIR), relFinal)
+                    Logs.info("[本地服务] 页面无适配副本，补转换：$relFinal（root=${root.absolutePath}，副本存在=${copy.isFile}，源mtime=${f.lastModified()}，副本mtime=${copy.lastModified()}）")
+                    WebConverter.ensureAdapted(root)
+                    WebConverter.readAdapted(root, relFinal) ?: f.readText(Charsets.UTF_8)
+                }
                 html = WebConverter.rewrite(html, loadManifest(root))
                 val viewRel = relFinal.substringBeforeLast('/', "")
                 val ctxJson = try {
