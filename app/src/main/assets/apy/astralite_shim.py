@@ -2088,6 +2088,16 @@ class _GroupFn:
             return fn
         return deco
 
+    def group(self, sub, *aliases, **k):
+        """1.7.458：多级命令组（如 @漫画.group("推送") → 再 @push_group.command("开")）。
+        旧版 __getattr__ 只返回占位类型，占位类型没有 .command → 插件类体执行期
+        AttributeError，整个插件导入失败。"""
+        sub_group = ("%s %s" % (self._group, str(sub).strip())).strip()
+
+        def deco(fn):
+            return _GroupFn(fn, sub_group)
+        return deco
+
     def __getattr__(self, n):
         if n.startswith("__"):
             raise AttributeError(n)
@@ -2519,6 +2529,48 @@ class _StarBase:
     async def html_render(self, tmpl, data, return_url=True, options=None, umo=None, **k):
         """官方 Star.html_render：Jinja2 渲染后转纯文本，再出文字卡。"""
         return await HTML_RENDERER.render_custom_template(tmpl, data, return_url)
+
+    # ---- 1.7.459：插件 KV 存储（官方 Star.get_kv_data / put_kv_data） ----
+    # Suwayomi 等插件用 self.get_kv_data 持久化订阅与时间戳；旧版基类没有这两个方法，
+    # Web 接口直接 AttributeError: 'SuwayomiPlugin' object has no attribute 'get_kv_data'。
+    # 落盘到 <插件数据目录>/kv.json，进程重启后仍在。
+    def _kv_file(self):
+        pid = getattr(self.config, "_pid", "") or _current_plugin_id or "unknown"
+        return os.path.join(_lite_path("data", "plugin_data", pid), "kv.json")
+
+    def _kv_load(self):
+        try:
+            with open(self._kv_file(), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _kv_save(self, d):
+        try:
+            p = self._kv_file()
+            tmp = p + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f, ensure_ascii=False, default=str)
+            os.replace(tmp, p)
+        except Exception as e:
+            logger.warning("[KV] 保存失败: %s" % e)
+
+    async def get_kv_data(self, key, default=None, *a, **k):
+        d = self._kv_load()
+        return d.get(key, default)
+
+    async def put_kv_data(self, key, value=None, *a, **k):
+        d = self._kv_load()
+        if value is None:
+            d.pop(key, None)
+        else:
+            d[key] = value
+        self._kv_save(d)
+        return True
+
+    async def delete_kv_data(self, key, *a, **k):
+        return await self.put_kv_data(key, None)
 
 
 # ---- 消息组件：补齐官方 core.message.components 的常用类型（1.7.301） ----

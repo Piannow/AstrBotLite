@@ -802,15 +802,19 @@ class ModelTab(private val act: Activity) : LinearLayout(act) {
                             "获取失败：" + (e.message ?: e.javaClass.simpleName)
                         }
                         handler.post {
+                            // 1.7.461：模型行可能带「（文生图）」这类标注，只作提示，不能存进模型名
                             val names = result.split("\n").map { it.trim() }
-                                .filter { it.isNotBlank() && !it.startsWith("无") && !it.startsWith("获取失败") }
-                            if (names.isEmpty()) {
+                                .filter { it.isNotBlank() && !it.startsWith("无") && !it.startsWith("获取失败") && !it.startsWith("提示：") }
+                            val shown = names.size
+                            val real = names.map { it.replace(Regex("（[^）]*）$"), "").trim() }
+                                .filter { it.isNotBlank() }
+                            if (real.isEmpty()) {
                                 tvResult.setTextColor(color(R.color.err))
                                 tvResult.text = result.take(300)
                             } else {
-                                for (n in names) knownModels.add(n)
+                                for (n in real) knownModels.add(n)
                                 tvResult.setTextColor(color(R.color.ok))
-                                tvResult.text = "已获取 ${names.size} 个模型，勾选后点「保存」"
+                                tvResult.text = "已获取 $shown 个模型，勾选后点「保存」"
                                 renderList()
                             }
                         }

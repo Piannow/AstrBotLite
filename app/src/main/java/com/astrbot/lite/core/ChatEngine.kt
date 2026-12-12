@@ -656,25 +656,33 @@ object ChatEngine {
                         else -> id
                     }
                     if (model.isBlank()) continue
-                    // 只保留文本生成类，避免把 embedding/图像模型也列出来
+                    // 1.7.461：文生图 / 图生图模型也要展示（@cf/flux、@cf/stable-diffusion 等），
+                    // 只过滤 embedding / 重排这类明显不能用于对话或出图的任务。
                     val task = m.optJSONObject("task")
                     val taskText = task?.let {
                         (it.optString("id") + " " + it.optString("name")).lowercase()
                     }.orEmpty()
-                    if (task != null &&
-                        taskText.isNotBlank() &&
-                        !taskText.contains("text generation") &&
-                        !taskText.contains("text-generation")
+                    if (taskText.contains("embedding") ||
+                        taskText.contains("rerank") ||
+                        taskText.contains("text classification") ||
+                        taskText.contains("text-to-speech") ||
+                        taskText.contains("automatic speech recognition")
                     ) {
                         continue
                     }
-                    models.add(model)
+                    val tag = when {
+                        taskText.contains("text-to-image") || taskText.contains("text to image") -> "（文生图）"
+                        taskText.contains("image-to-image") || taskText.contains("image to image") -> "（图生图）"
+                        taskText.contains("text-to-video") || taskText.contains("text to video") -> "（文生视频）"
+                        else -> ""
+                    }
+                    models.add(model + tag)
                 }
                 if (models.isEmpty()) {
                     "无可用模型"
                 } else {
                     models.distinct().sorted().joinToString("\n") +
-                        "\n\n提示：Workers AI 的对话模型名必须以 @cf/ 开头"
+                        "\n\n提示：对话模型直接用 @cf/ 开头的名称；标注「文生图 / 图生图」的可填到图像生成配置里"
                 }
             }
         } catch (e: Exception) {

@@ -106,6 +106,10 @@ object ImageGenEngine {
             return null
         }
         return try {
+            // 1.7.461：Cloudflare Workers AI 走原生 /ai/run/<model> 接口（请求体不是 OpenAI 格式），单独分支
+            if (isCfWorkersAi(cfg.baseUrl)) {
+                return generateCf(cfg.baseUrl, cfg.apiKey, cfg.model, clean)
+            }
             val body = JSONObject()
                 .put("model", cfg.model)
                 .put("prompt", clean)
@@ -297,6 +301,68 @@ object ImageGenEngine {
         }
     }
 
+    /** Cloudflare Workers AI 的 OpenAI 兼容地址 */
+    private fun isCfWorkersAi(base: String): Boolean =
+        base.contains("api.cloudflare.com/client/v4/accounts/")
+
+    /**
+     * 1.7.461：Cloudflare Workers AI 出图。
+     * baseUrl 形如 https://api.cloudflare.com/client/v4/accounts/<账号ID>/ai/v1
+     * → 实际调用 https://api.cloudflare.com/client/v4/accounts/<账号ID>/ai/run/<model>
+     * 请求体 {"prompt": "..."}（flux 支持 steps/width/height，默认不传由模型自定）
+     * 响应：图片二进制直接作为 body，或有 result.image（base64）
+     */
+    private fun generateCf(base: String, apiKey: String, model: String, prompt: String): Pair<ByteArray, String>? {
+        val root = base.substringBefore("/ai/") + "/ai/run/"
+        val url = root + model
+        Logs.info("[文生图] Cloudflare Workers AI：$url")
+        val body = JSONObject().put("prompt", prompt)
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiKey")
+            .header("Content-Type", "application/json")
+            .post(RequestBody.create(json, body.toString()))
+            .build()
+        for (attempt in 1..3) {
+            var retry = false
+            try {
+                http.newCall(req).execute().use { r ->
+                    val bytes = r.body?.bytes() ?: ByteArray(0)
+                    if (!r.isSuccessful) {
+                        Logs.warn("[文生图] Cloudflare HTTP ${r.code}: ${String(bytes).take(200)}")
+                        retry = r.code == 429 || r.code >= 500
+                    } else {
+                        // 有的模型直接回图片二进制
+                        if (bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()) {
+                            Logs.info("[文生图] Cloudflare 出图成功（二进制）${bytes.size} 字节")
+                            return bytes to "png"
+                        }
+                        // 有的是 JSON 里 result.image（base64）
+                        val text = String(bytes)
+                        val r2 = parseImageBody(text, "b64")
+                        if (r2 != null) {
+                            Logs.info("[文生图] Cloudflare 出图成功 ${r2.first.size} 字节")
+                            return r2
+                        }
+                        Logs.warn("[文生图] Cloudflare 响应无图：${text.take(240)}")
+                        return null
+                    }
+                }
+            } catch (e: Exception) {
+                Logs.warn("[文生图] Cloudflare 请求异常: ${e.message}")
+                retry = true
+            }
+            if (!retry || attempt == 3) return null
+            try {
+                Thread.sleep(if (attempt == 1) 500L else 1500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
+    }
+
     /** 解析 images 接口标准响应：data[0].b64_json / data[0].url（兼容根级 url） */
     private fun parseImageBody(bodyStr: String, responseFormat: String): Pair<ByteArray, String>? {
         return try {
@@ -311,6 +377,12 @@ object ImageGenEngine {
             if (url.isNotBlank()) {
                 val bytes = download(url) ?: return null
                 return bytes to imageExt(responseFormat, url)
+            }
+            // 1.7.461：Cloudflare Workers AI 原生响应 {"result":{"image":"<base64>"}}
+            val cfImage = root.optJSONObject("result")?.optString("image", "").orEmpty()
+            if (cfImage.isNotBlank()) {
+                val bytes = android.util.Base64.decode(cfImage, android.util.Base64.DEFAULT)
+                if (bytes.isNotEmpty()) return bytes to imageExt(responseFormat)
             }
             null
         } catch (_: Exception) {
