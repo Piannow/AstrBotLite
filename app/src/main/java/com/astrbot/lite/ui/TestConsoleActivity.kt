@@ -33,7 +33,10 @@ import com.astrbot.lite.core.Logs
 import com.astrbot.lite.core.PluginManager
 import com.astrbot.lite.core.QQPanelSync
 import com.astrbot.lite.core.QqMessageEvent
+import com.astrbot.lite.core.Storage
 import com.astrbot.lite.ui.DpadFocus.scrollDescendantToBottom
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -195,9 +198,17 @@ class TestConsoleActivity : Activity() {
         // 默认建一个私聊会话，进来就能发消息
         newConv("c2c", "test_user_001", "我", silent = true)
         setFilter("c2c")
+        // 1.7.450：会话与消息从磁盘恢复（退出再进不丢）；失败时保留上面的默认会话
+        loadState()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveState()
     }
 
     override fun onDestroy() {
+        saveState()
         super.onDestroy()
         Logs.removeListener(logListener)
         PluginManager.testNotify = null
@@ -697,8 +708,8 @@ class TestConsoleActivity : Activity() {
         filterKind = kind
         btnPrivate.isEnabled = kind != "c2c"
         btnGroup.isEnabled = kind != "group"
-        // 切环境时自动切到该环境下的第一个会话，没有就新建一个
-        val c = convs.firstOrNull { it.kind == kind } ?: newConv(kind, defaultId(kind), "我")
+        // 切环境时自动切到该环境下的会话（优先最近用过的那个），没有就新建一个
+        val c = convs.lastOrNull { it.kind == kind } ?: newConv(kind, defaultId(kind), "我")
         selectConv(c)
     }
 
@@ -714,6 +725,96 @@ class TestConsoleActivity : Activity() {
         convs.add(c)
         if (!silent) Logs.info("[测试] 新建${if (kind == "group") "群聊" else "私聊"}会话：$openid")
         return c
+    }
+
+    // ---------------- 测试会话持久化（1.7.450） ----------------
+    /**
+     * 测试台的会话和消息落到 Storage/console.json，退出（onPause/onDestroy）时保存、进页面时恢复。
+     * 旧版只存在内存，退出即清空，重进只剩一个空的 test_user_001。
+     */
+    private fun stateFile(): java.io.File = java.io.File(Storage.dir("console"), "console.json")
+
+    /** 单会话最多保留的消息条数（防止文件无限增长） */
+    private val maxMsgsPerConv = 300
+
+    private fun saveState() {
+        try {
+            val root = JSONObject()
+            root.put("filter", filterKind)
+            val arr = JSONArray()
+            for (c in convs) {
+                val o = JSONObject()
+                    .put("kind", c.kind)
+                    .put("openid", c.openid)
+                    .put("nick", c.nick)
+                    .put("current", c === current)
+                val msgs = JSONArray()
+                for (m in c.messages.takeLast(maxMsgsPerConv)) {
+                    msgs.put(
+                        JSONObject()
+                            .put("from", m.from)
+                            .put("text", m.text)
+                            .put("time", m.time)
+                            .put("msgId", m.msgId)
+                            .put("media", m.media ?: "")
+                            .put("image", m.image ?: ""),
+                    )
+                }
+                o.put("messages", msgs)
+                arr.put(o)
+            }
+            root.put("convs", arr)
+            stateFile().writeText(root.toString())
+            Logs.info("[测试] 已保存 ${convs.size} 个会话（消息 ${convs.sumOf { it.messages.size }} 条）→ ${stateFile().absolutePath}")
+        } catch (t: Throwable) {
+            Logs.warn("[测试] 会话保存失败：${t.javaClass.simpleName} ${t.message}")
+        }
+    }
+
+    private fun loadState() {
+        val f = stateFile()
+        if (!f.isFile) return
+        try {
+            val root = JSONObject(f.readText())
+            val arr = root.optJSONArray("convs") ?: return
+            if (arr.length() == 0) return
+            convs.clear()
+            current = null
+            var restoredCurrent: Conv? = null
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val kind = o.optString("kind", "c2c")
+                val openid = o.optString("openid")
+                if (openid.isBlank()) continue
+                val c = newConv(kind, openid, o.optString("nick", "我"), silent = true)
+                val msgs = o.optJSONArray("messages")
+                if (msgs != null) {
+                    for (j in 0 until msgs.length()) {
+                        val m = msgs.optJSONObject(j) ?: continue
+                        c.messages.add(
+                            Msg(
+                                m.optString("from", "user"),
+                                m.optString("text"),
+                                m.optLong("time", 0L),
+                                m.optString("msgId"),
+                                m.optString("media").ifBlank { null },
+                                m.optString("image").ifBlank { null },
+                            ),
+                        )
+                    }
+                }
+                if (o.optBoolean("current")) restoredCurrent = c
+            }
+            if (convs.isEmpty()) return
+            val fk = root.optString("filter", convs.first().kind)
+            filterKind = fk
+            btnPrivate.isEnabled = fk != "c2c"
+            btnGroup.isEnabled = fk != "group"
+            selectConv(restoredCurrent ?: convs.firstOrNull { it.kind == fk } ?: convs.first())
+            Logs.info("[测试] 已恢复 ${convs.size} 个会话（消息 ${convs.sumOf { it.messages.size }} 条）")
+        } catch (t: Throwable) {
+            Logs.warn("[测试] 会话恢复失败：${t.javaClass.simpleName} ${t.message}")
+        }
     }
 
     private fun selectConv(c: Conv) {
