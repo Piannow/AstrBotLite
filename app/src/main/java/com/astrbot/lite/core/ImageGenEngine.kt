@@ -306,62 +306,67 @@ object ImageGenEngine {
         base.contains("api.cloudflare.com/client/v4/accounts/")
 
     /**
-     * 1.7.461：Cloudflare Workers AI 出图。
-     * baseUrl 形如 https://api.cloudflare.com/client/v4/accounts/<账号ID>/ai/v1
-     * → 实际调用 https://api.cloudflare.com/client/v4/accounts/<账号ID>/ai/run/<model>
-     * 请求体 {"prompt": "..."}（flux 支持 steps/width/height，默认不传由模型自定）
-     * 响应：图片二进制直接作为 body，或有 result.image（base64）
+     * Cloudflare Workers AI 出图。
+     * baseUrl：https://api.cloudflare.com/client/v4/accounts/<账号ID>/ai/v1
+     * 调用：  https://api.cloudflare.com/client/v4/accounts/<账号ID>/ai/run/<model>
+     *
+     * 请求体按 Workers AI 的 REST 规范用 multipart/form-data，prompt 为表单字段。
+     * 用 application/json 时服务端不解析 prompt，会返回模型自带示例图。
+     * 响应：result.image（base64）或图片二进制。
      */
     private fun generateCf(base: String, apiKey: String, model: String, prompt: String): Pair<ByteArray, String>? {
-        val root = base.substringBefore("/ai/") + "/ai/run/"
-        val url = root + model
-        Logs.info("[文生图] Cloudflare Workers AI：$url")
-        val body = JSONObject().put("prompt", prompt)
+        lastCfError = ""
+        val url = base.substringBefore("/ai/") + "/ai/run/" + model
+        Logs.info("[文生图] Cloudflare Workers AI：$url，prompt=$prompt")
+        val body = okhttp3.MultipartBody.Builder()
+            .setType(okhttp3.MultipartBody.FORM)
+            .addFormDataPart("prompt", prompt)
+            .build()
         val req = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $apiKey")
-            .header("Content-Type", "application/json")
-            .post(RequestBody.create(json, body.toString()))
+            .post(body)
             .build()
-        for (attempt in 1..3) {
-            var retry = false
-            try {
-                http.newCall(req).execute().use { r ->
-                    val bytes = r.body?.bytes() ?: ByteArray(0)
-                    if (!r.isSuccessful) {
-                        Logs.warn("[文生图] Cloudflare HTTP ${r.code}: ${String(bytes).take(200)}")
-                        retry = r.code == 429 || r.code >= 500
-                    } else {
-                        // 有的模型直接回图片二进制
-                        if (bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()) {
-                            Logs.info("[文生图] Cloudflare 出图成功（二进制）${bytes.size} 字节")
-                            return bytes to "png"
-                        }
-                        // 有的是 JSON 里 result.image（base64）
-                        val text = String(bytes)
-                        val r2 = parseImageBody(text, "b64")
-                        if (r2 != null) {
-                            Logs.info("[文生图] Cloudflare 出图成功 ${r2.first.size} 字节")
-                            return r2
-                        }
-                        Logs.warn("[文生图] Cloudflare 响应无图：${text.take(240)}")
-                        return null
-                    }
+        return try {
+            http.newCall(req).execute().use { r ->
+                val bytes = r.body?.bytes() ?: ByteArray(0)
+                if (!r.isSuccessful) {
+                    val errText = String(bytes)
+                    lastCfError = "HTTP ${r.code} ${errText.take(200)}"
+                    Logs.warn("[文生图] Cloudflare HTTP ${r.code}：${errText.take(300)}")
+                    return null
                 }
-            } catch (e: Exception) {
-                Logs.warn("[文生图] Cloudflare 请求异常: ${e.message}")
-                retry = true
+                // 直接回图片二进制
+                if (bytes.size > 8 && bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte()) {
+                    Logs.info("[文生图] Cloudflare 出图成功（二进制）${bytes.size} 字节，md5=${md5(bytes)}")
+                    return bytes to "png"
+                }
+                val text = String(bytes)
+                val out = parseImageBody(text, "b64")
+                if (out != null) {
+                    Logs.info("[文生图] Cloudflare 出图成功 ${out.first.size} 字节，md5=${md5(out.first)}")
+                } else {
+                    lastCfError = "响应无图：${text.take(200)}"
+                    Logs.warn("[文生图] Cloudflare 响应无图：${text.take(300)}")
+                }
+                out
             }
-            if (!retry || attempt == 3) return null
-            try {
-                Thread.sleep(if (attempt == 1) 500L else 1500L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return null
-            }
+        } catch (e: Exception) {
+            lastCfError = "请求异常：${e.message}"
+            Logs.warn("[文生图] Cloudflare 请求异常：${e.message}")
+            null
         }
-        return null
     }
+
+    /** 图片指纹：用于确认不同 prompt 出的不是同一张示例图 */
+    private fun md5(bytes: ByteArray): String {
+        val d = java.security.MessageDigest.getInstance("MD5").digest(bytes)
+        return d.joinToString("") { "%02x".format(it) }.take(12)
+    }
+
+    /** 最近一次 Cloudflare 出图的失败原因（成功后清空），供插件层给出准确提示 */
+    @Volatile var lastCfError = ""
+        private set
 
     /** 解析 images 接口标准响应：data[0].b64_json / data[0].url（兼容根级 url） */
     private fun parseImageBody(bodyStr: String, responseFormat: String): Pair<ByteArray, String>? {

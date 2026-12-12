@@ -807,10 +807,13 @@ object PluginManager {
         val backup = backupExistingPlugin(entry.id)
         val target = pluginDir(entry.id)
         target.mkdirs()
+        // 下载回调在下载线程上执行，没有 ThreadLocal 绑定：进度/终态一律按 taskId 归属，
+        // 否则多插件并行安装时进度会丢失或串到别的插件上
+        val taskId = InstallProgress.currentId()
         return try {
             if (entry.downloadUrl.isNotBlank()) {
                 // 下载 zip（1.7.120：单源直接下载，无断点续传）
-                InstallProgress.update("下载插件包…", 10)
+                InstallProgress.updateFor(taskId, "下载插件包…", 10)
                 var lastTick = 0L
                 var lastDone = 0L
                 var speed = 0L
@@ -829,35 +832,35 @@ object PluginManager {
                         val kbSpeed = if (speed >= 1024) "${speed / 1024} MB/s" else "$speed KB/s"
                         if (total > 0) {
                             val pct = (done * 45 / total).toInt().coerceIn(0, 45)
-                            InstallProgress.update("下载 $kbSpeed ${done / 1024}/${total / 1024} KB", pct)
+                            InstallProgress.updateFor(taskId, "下载 $kbSpeed ${done / 1024}/${total / 1024} KB", pct)
                         } else {
-                            InstallProgress.update("下载 $kbSpeed ${done / 1024} KB", 10)
+                            InstallProgress.updateFor(taskId, "下载 $kbSpeed ${done / 1024} KB", 10)
                         }
                     },
                 )
                 if (bytes == null) {
                     cleanupInstall(entry.id, backup)
                     if (InstallProgress.isCancelled()) {
-                        InstallProgress.finish(false, "已取消安装（残留已清理）")
+                        InstallProgress.finishFor(taskId, false, "已取消安装（残留已清理）")
                     } else {
-                        InstallProgress.finish(false, "下载失败（已清理残留）")
+                        InstallProgress.finishFor(taskId, false, "下载失败（已清理残留）")
                     }
                     return false
                 }
                 if (InstallProgress.isCancelled()) {
                     cleanupInstall(entry.id, backup)
-                    InstallProgress.finish(false, "已取消安装（残留已清理）")
+                    InstallProgress.finishFor(taskId, false, "已取消安装（残留已清理）")
                     return false
                 }
                 // 解压到插件目录
-                InstallProgress.update("写入插件目录…", 60)
+                InstallProgress.updateFor(taskId, "写入插件目录…", 60)
                 val zis = ZipInputStream(java.io.ByteArrayInputStream(bytes))
                 var ze = zis.nextEntry
                 while (ze != null) {
                     if (InstallProgress.isCancelled()) {
                         zis.close()
                         cleanupInstall(entry.id, backup)
-                        InstallProgress.finish(false, "已取消安装（残留已清理）")
+                        InstallProgress.finishFor(taskId, false, "已取消安装（残留已清理）")
                         return false
                     }
                     // 安全解压：zip 条目名不可信，拒绝 ../ 与绝对路径（Zip Slip 防护）
@@ -884,12 +887,12 @@ object PluginManager {
             Logs.info("插件“${entry.name} v${entry.version}”安装成功")
             discardBackup(backup)
             QQPanelSync.requestSync()
-            InstallProgress.finish(true, "安装成功")
+            InstallProgress.finishFor(taskId, true, "安装成功")
             true
         } catch (e: Exception) {
             Logs.err("插件 ${entry.name} 安装失败: ${e.message}")
             cleanupInstall(entry.id, backup)
-            InstallProgress.finish(false, "安装失败（已清理残留）")
+            InstallProgress.finishFor(taskId, false, "安装失败（已清理残留）")
             false
         }
     }
@@ -1235,18 +1238,19 @@ object PluginManager {
     private fun cancelCheckpoint(pid: String, backup: File? = null): Boolean {
         if (!InstallProgress.isCancelled()) return false
         cleanupInstall(pid, backup)
-        InstallProgress.finish(false, "已取消安装（残留已清理）")
+        InstallProgress.finishFor(InstallProgress.currentId(), false, "已取消安装（残留已清理）")
         return true
     }
 
     /** 安装收尾：检测 web 视图 → Web 离线转换（外链资源本地化）→ 进度完成。失败不影响安装结果。
      *  1.7.201：新增 backup 参数——收尾阶段取消/失败时带上备份恢复；成功时丢弃备份。 */
     private fun finishAstrBotInstall(pid: String, name: String, pyOk: Boolean, backup: File? = null): Boolean {
+        val taskId = InstallProgress.currentId()
         try {
-            InstallProgress.update("检测 Web 视图…", 70)
+            InstallProgress.updateFor(taskId, "检测 Web 视图…", 70)
             if (InstallProgress.isCancelled()) {
                 cleanupInstall(pid, backup)
-                InstallProgress.finish(false, "已取消安装（残留已清理）")
+                InstallProgress.finishFor(taskId, false, "已取消安装（残留已清理）")
                 return false
             }
             val apyDir = PythonRuntime.pluginDir(pid)
@@ -1254,7 +1258,7 @@ object PluginManager {
                 WebConverter.convert(dir) { stage, d, t ->
                     if (InstallProgress.isCancelled()) return@convert
                     val pct = 70 + if (t > 0) d * 27 / t else 27
-                    InstallProgress.update(stage, pct.coerceIn(70, 97))
+                    InstallProgress.updateFor(taskId, stage, pct.coerceIn(70, 97))
                 }
             }
             if (meta != null) {
@@ -1262,15 +1266,15 @@ object PluginManager {
             }
             if (InstallProgress.isCancelled()) {
                 cleanupInstall(pid, backup)
-                InstallProgress.finish(false, "已取消安装（残留已清理）")
+                InstallProgress.finishFor(taskId, false, "已取消安装（残留已清理）")
                 return false
             }
-            InstallProgress.finish(true, "安装成功")
+            InstallProgress.finishFor(taskId, true, "安装成功")
             discardBackup(backup)
             if (InstallProgress.isCancelled()) return false
         } catch (e: Exception) {
             Logs.warn("[Web转换]「$name」收尾失败（不影响安装）: ${e.message}")
-            InstallProgress.finish(true, "安装成功")
+            InstallProgress.finishFor(taskId, true, "安装成功")
         }
         return true
     }
@@ -1287,12 +1291,13 @@ object PluginManager {
         // 1.7.201：安装前先备份已有同名插件，失败/取消时恢复，成功时丢弃
         val pid = entry.name
         val backup = backupExistingPlugin(pid)
+        // 先取到本线程绑定的任务 id：下载/解压/转换的回调都在别的线程，进度必须按 id 归属
+        val taskId = InstallProgress.currentId()
         return try {
-            InstallProgress.start("下载插件包…")
+            InstallProgress.updateFor(taskId, "下载插件包…", 0)
             // 1.7.171 修复"下载全程卡 0%"：分块下载的进度回调发生在下载线程池线程上，
             // 那里没有安装任务的 ThreadLocal 绑定（cur()==null）→ 旧 update() 会把每一条
-            // 进度静默丢弃。这里先取到本线程的任务 id，回调里用 updateFor 显式带上。
-            val taskId = InstallProgress.currentId()
+            // 进度静默丢弃。这里用上面取到的 taskId，回调里显式带上。
             val lastTick = java.util.concurrent.atomic.AtomicLong(0L)
             val onProg: (Long, Long) -> Unit = { done, total ->
                 // 1.7.433：安装包下载进度同时写运行日志（界面进度条之外可回看/排障）
@@ -1348,20 +1353,22 @@ object PluginManager {
                 Logs.err("插件 ${entry.shownName} 下载失败：$zipUrl（$why）")
                 if (cancelCheckpoint(pid, backup)) return false
                 cleanupInstall(pid, backup)
-                InstallProgress.finish(false, "下载失败：$why（已清理半成品）")
+                InstallProgress.finishFor(taskId, false, "下载失败：$why（已清理半成品）")
                 return false
             }
             if (cancelCheckpoint(pid, backup)) return false
             // ① 原始 zip 装进统一 Python 环境（共享 site-packages，不转换）
             val pyOk = try {
-                InstallProgress.update("写入 Python 统一环境…", 46)
+                InstallProgress.updateFor(taskId, "写入 Python 统一环境…", 46)
                 val ok = PythonRuntime.installZip(
                     pid,
                     bytes,
                     onEntry = { done, total ->
                         if (InstallProgress.isCancelled()) return@installZip
                         val pct = if (total > 0) 46 + done * 14 / total else 52
-                        InstallProgress.update("写入 Python 统一环境 $done/$total", pct.coerceIn(46, 60))
+                        // 解压回调在解压线程上执行，没有 ThreadLocal 绑定；必须显式指定 taskId，
+                        // 否则多插件并行安装时进度会被丢弃或写到别的插件上（表现为进度混乱）
+                        InstallProgress.updateFor(taskId, "写入 Python 统一环境 $done/$total", pct.coerceIn(46, 60))
                     },
                     shouldCancel = { InstallProgress.isCancelled() },
                 )
@@ -1380,7 +1387,7 @@ object PluginManager {
             if (cancelCheckpoint(pid, backup)) return false
             // ② 仍走转换生成 plugin.json（命令匹配/触发）；转换失败不阻断——只要 Python 环境装上了，
             //    用户也能手动发命令触发（由垫片注册表分发）
-            InstallProgress.update("转换生成插件配置…", 62)
+            InstallProgress.updateFor(taskId, "转换生成插件配置…", 62)
             // lenient：真 Python 环境可跑多文件包——不因"相对导入"拒绝，保证 _conf_schema 配置与 README 文档迁移
             val cr = PluginConverter.convertZip(bytes, lenient = true)
             cr.log.lines().filter { it.isNotBlank() }.forEach { Logs.info(it) }
@@ -1444,7 +1451,7 @@ object PluginManager {
         } catch (e: Exception) {
             Logs.err("安装 ${entry.shownName} 失败: ${e.message}")
             cleanupInstall(pid, backup)
-            InstallProgress.finish(false, "安装失败：${e.message}（残留已清理）")
+            InstallProgress.finishFor(taskId, false, "安装失败：${e.message}（残留已清理）")
             false
         }
     }
@@ -1914,11 +1921,11 @@ object PluginManager {
                                 "模型${if ((cm["model"] ?: "").isBlank()) "空✗" else "✓"}）"
                         }
                         Logs.warn("[文生图] 生成失败 · $diag")
-                        return PluginHit(
-                            true,
-                            "文生图没成功。$diag\n请到 插件页→文生图→配置（或 设置→AI池）把空缺项补齐后重试；仍失败则看服务地址是否可访问。",
-                            null,
-                        )
+                        // 配置齐全时直接回显服务端错误，别再一律让人「补齐空缺项」
+                        val why = ImageGenEngine.lastCfError.ifBlank {
+                            "请到 插件页→文生图→配置（或 设置→AI池）把空缺项补齐后重试；仍失败则看服务地址是否可访问。"
+                        }
+                        return PluginHit(true, "文生图没成功。$diag\n$why", null)
                     }
                     // 出图字节走内存（不落盘），PluginHit.media 承载；BotEngine 发送后 hit 局部变量释放，字节数组随之 GC 回收
                     return PluginHit(true, null, null, null, null, gen.first, gen.second)

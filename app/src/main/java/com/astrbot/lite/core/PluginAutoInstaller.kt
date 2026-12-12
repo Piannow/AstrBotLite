@@ -68,6 +68,7 @@ object PluginAutoInstaller {
             } catch (_: Throwable) {}
             InstallProgress.update("完成：成功 " + ok + " / 失败 " + fail.size, 100)
             InstallProgress.finish(fail.isEmpty(), if (fail.isEmpty()) "全部完成" else "部分失败")
+            InstallProgress.detach()
             onDone(ok, fail)
         }.apply {
             isDaemon = true

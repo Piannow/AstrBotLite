@@ -93,6 +93,12 @@ object InstallProgress {
         if (!order.contains(id)) order.add(id)
     }
 
+    /** 1.7.468：解除本线程绑定。线程池线程会被复用，工作结束后必须清掉，
+     *  否则残留绑定会让后续别的安装的进度串到旧任务上。 */
+    fun detach() {
+        local.remove()
+    }
+
     /** 安装链路检查点：本线程绑定任务被请求取消时 true */
     fun isCancelled(): Boolean = cur()?.cancelled == true
 
@@ -231,6 +237,21 @@ object InstallProgress {
         val t = if (taskId.isNullOrBlank()) cur() else tasks[taskId]
         if (t == null) return
         t.stage = stage
+        dispatch()
+    }
+
+    /** 1.7.468：按 taskId 结束任务。多插件并行安装时，安装线程/回调线程的 ThreadLocal
+     *  绑定并不可靠（解压、Web 转换都在别的线程回调），必须显式指定归属，否则终态会写到
+     *  别的插件的进度条上。 */
+    fun finishFor(taskId: String?, ok: Boolean, message: String) {
+        val t = if (taskId.isNullOrBlank()) cur() else tasks[taskId]
+        if (t == null) return
+        t.stage = message
+        t.percent = 100
+        t.active = false
+        t.ok = ok
+        t.cancelled = !ok && t.cancelled
+        t.message = message
         dispatch()
     }
 

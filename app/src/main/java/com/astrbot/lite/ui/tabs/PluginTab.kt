@@ -1347,8 +1347,12 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                     // 1.7.299：异常必须终结任务——旧版直接吞掉，任务一直 active，
                     // 之后每次点安装都提示“正在安装中”（表现为按钮点一次就失效）。
                     Logs.err("[安装] $title 异常: ${e.message}")
-                    InstallProgress.finish(false, "安装异常：${e.message?.take(80)}（残留已清理）")
+                    InstallProgress.finishFor(taskId, false, "安装异常：${e.message?.take(80)}（残留已清理）")
                     false
+                } finally {
+                    // 1.7.468：线程池会复用线程，绑定必须解除，否则后续别的安装的
+                    // 进度回调会顺着残留绑定写到这个已结束的任务上（进度串台）
+                    InstallProgress.detach()
                 }
                 handler.post {
                     refresh()
