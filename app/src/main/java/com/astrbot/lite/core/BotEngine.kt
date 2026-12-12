@@ -345,7 +345,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                         }
                     }
                     "record" -> {
-                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        val bytes = fileBytes(p) ?: downloadBytes(p.url)
                         if (bytes != null && bytes.isNotEmpty()) {
                             client?.sendVoice(kind, openid, bytes)
                             emitChat(ChatEntry("bot", "🎤（语音）", System.currentTimeMillis(), sessionKey))
@@ -353,7 +353,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                         }
                     }
                     "video" -> {
-                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        val bytes = fileBytes(p) ?: downloadBytes(p.url)
                         if (bytes != null && bytes.isNotEmpty()) {
                             client?.sendVideo(kind, openid, bytes, "mp4")
                             emitChat(ChatEntry("bot", "🎬（视频）", System.currentTimeMillis(), sessionKey))
@@ -362,9 +362,11 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                     }
                     "file" -> {
                         val name = p.name.ifBlank { "文件" }
-                        val link = p.url.ifBlank { p.path }
-                        if (link.isNotBlank()) {
-                            client?.sendText(kind, openid, "📎 $name\n$link")
+                        // 1.7.454：真实环境按文件上传（富媒体 file_type=4 + msg_type=7）发真包；
+                        // 旧版只发一条「📎 名称 + 内部路径」文本，用户收不到文件。
+                        // 1.7.455：本地文件走流式上传，61MB 的 ZIP 不再整包读入内存（曾 OOM）。
+                        val ok = sendFilePart(kind, openid, name, p)
+                        if (ok) {
                             emitChat(ChatEntry("bot", "📎（文件）$name", System.currentTimeMillis(), sessionKey))
                             sent = true
                         }
@@ -378,6 +380,36 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
             fireAfterMessageSent(sessionKey, parts.filter { it.type == "text" }.joinToString("\n") { it.text })
         }
         return sent
+    }
+
+    /**
+     * 1.7.455：发文件段。本地已有文件走流式上传（不整包读入内存），
+     * 仅当只有 URL 时才下载到临时文件后再流式上传。
+     */
+    private fun sendFilePart(kind: String, openid: String, name: String, p: PythonRuntime.PyPart): Boolean {
+        val c = client ?: return false
+        val local = java.io.File(p.path)
+        if (p.b64.isBlank() && local.isFile && local.length() > 0L) {
+            return c.sendFile(kind, openid, name, local)
+        }
+        if (p.b64.isNotBlank()) {
+            val bytes = fileBytes(p)
+            if (bytes == null) {
+                Logs.warn("[插件发送] 文件 base64 解码失败：$name")
+                return false
+            }
+            return c.sendFile(kind, openid, name, bytes)
+        }
+        if (p.url.startsWith("http")) {
+            val bytes = downloadBytes(p.url)
+            if (bytes == null) {
+                Logs.warn("[插件发送] 文件下载失败：$name url=${p.url.take(120)}")
+                return false
+            }
+            return c.sendFile(kind, openid, name, bytes)
+        }
+        Logs.warn("[插件发送] 文件不存在：$name path=${p.path.take(160)}")
+        return false
     }
 
     /** part 自带内容（base64/本地文件）→ 字节；URL 需走 downloadBytes。上限 24MB 防内存爆 */
@@ -395,6 +427,27 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         }
     } catch (e: Exception) {
         Logs.warn("[插件发送] 读取媒体失败：${e.message}")
+        null
+    }
+
+    /**
+     * 1.7.454：发文件用的读取（上限 100MB）。JM 这类本子 ZIP 常到 60MB+，
+     * 用 partBytes 的 24MB 上限会被判空、静默失败。
+     */
+    private fun fileBytes(p: PythonRuntime.PyPart): ByteArray? = try {
+        when {
+            p.b64.isNotBlank() -> {
+                val raw = if (p.b64.contains(",")) p.b64.substringAfter(",") else p.b64
+                android.util.Base64.decode(raw, android.util.Base64.DEFAULT)
+            }
+            p.path.isNotBlank() -> {
+                val f = java.io.File(p.path)
+                if (f.isFile && f.length() in 1..(100L * 1024 * 1024)) f.readBytes() else null
+            }
+            else -> null
+        }
+    } catch (e: Exception) {
+        Logs.warn("[插件发送] 读取文件失败：${e.message}")
         null
     }
 
@@ -1172,7 +1225,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                         }
                     }
                     "record" -> {
-                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        val bytes = fileBytes(p) ?: downloadBytes(p.url)
                         if (bytes != null && bytes.isNotEmpty()) {
                             if (testMode) {
                                 sendVoiceOrTest(ev, bytes)
@@ -1185,7 +1238,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                         }
                     }
                     "video" -> {
-                        val bytes = partBytes(p) ?: downloadBytes(p.url)
+                        val bytes = fileBytes(p) ?: downloadBytes(p.url)
                         if (bytes != null && bytes.isNotEmpty()) {
                             if (testMode) {
                                 emitTestReply(ev, "🎬（视频 ${bytes.size / 1024}KB）")
@@ -1207,6 +1260,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                                 // 1.7.431：测试台没有真实上传通道，旧版直接 deliver() 导致
                                 // 「插件打包完成但界面什么都不显示」。这里把文件拷到可访问的
                                 // exports/ 并把路径作为气泡回执，测试台也能验收产物。
+                                // 真实环境走下面 else 分支发文件本体。
                                 val shown = try {
                                     val src = java.io.File(p.path)
                                     if (src.isFile) {
@@ -1227,7 +1281,12 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                                 }
                                 emitTestReply(ev, "📎 $name\n$shown")
                             } else {
-                                deliver(ev, "📎 $name\n$link", tts = false)
+                                // 1.7.454：真实环境发真文件，不再把内部路径当文本发出去
+                                // 1.7.454：真实环境发真文件，不再把内部路径当文本发出去
+                                // 1.7.455：本地文件走流式上传，避免大包 OOM
+                                if (sendFilePart(ev.kind, ev.openid, name, p)) {
+                                    emitChat(ChatEntry("bot", "📎（文件）$name", System.currentTimeMillis(), convKey))
+                                }
                             }
                         }
                     }

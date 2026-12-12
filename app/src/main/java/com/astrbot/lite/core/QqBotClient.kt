@@ -730,6 +730,221 @@ class QqBotClient(
         }
     }
 
+    /**
+     * 1.7.454：发文件（QQ 官方富媒体 file_type=4）。
+     *
+     * 旧版插件的 file 段落只发了一条「📎 名称 + 内部路径」的文本，用户永远收不到包本身。
+     * 官方接口先上传素材拿 file_info，再以 msg_type=7 发一条富媒体消息；返回是否成功。
+     */
+    fun sendFile(kind: String, openid: String, name: String, bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) {
+            Logs.warn("[发文件] 内容为空，跳过")
+            return false
+        }
+        // 1.7.456：统一走分片上传，内存里先落一个临时文件（小文件也无妨）
+        val tmp = java.io.File(Storage.dir("tmp"), "qqsend_" + System.currentTimeMillis() + ".bin")
+        return try {
+            java.io.FileOutputStream(tmp).use { it.write(bytes) }
+            sendFile(kind, openid, name, tmp)
+        } catch (t: Throwable) {
+            Logs.warn("[发文件] 临时落盘失败：${t.javaClass.simpleName} ${t.message}")
+            false
+        } finally {
+            try {
+                tmp.delete()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /** 1.7.456：直接按磁盘文件发送（分片上传，不会把整包读进内存） */
+    fun sendFile(kind: String, openid: String, name: String, file: java.io.File): Boolean {
+        if (!file.isFile || file.length() <= 0L) {
+            Logs.warn("[发文件] 文件不存在或为空：${file.absolutePath}")
+            return false
+        }
+        return try {
+            val mb = file.length() / 1024.0 / 1024.0
+            Logs.info("[发文件] 开始发送：$name（${String.format("%.2f", mb)} MB，流式）")
+            if (mb > 20.0) Logs.warn("[发文件] 文件偏大（${String.format("%.2f", mb)} MB），QQ 富媒体可能拒收，仍尝试发送")
+            val fileInfo = uploadFileInfoStream(kind, openid, name, file) ?: return false
+            val body = JSONObject()
+                .put("msg_type", 7)
+                .put("media", JSONObject().put("file_info", fileInfo))
+            val mid = sendRaw(kind, openid, body.toString(), "发文件")
+            if (mid != null) {
+                Logs.info("[发文件] 文件发送成功：$name")
+                true
+            } else {
+                Logs.warn("[发文件] 文件消息发送失败：$name")
+                false
+            }
+        } catch (t: Throwable) {
+            Logs.warn("[发文件] 异常：${t.javaClass.simpleName} ${t.message}")
+            false
+        }
+    }
+
+    /**
+     * 1.7.456：文件上传改为官方分片上传（大文件唯一可行路径）。
+     *
+     * 1.7.455 的 base64 内联上传被网关挡回 `413 Request Entity Too Large`：83MB 的上传体
+     * 超过接口请求体上限。官方文档明确大文件要走 预上传 → 分片 PUT → 分片确认 → 合并：
+     *   1. POST /v2/{users|groups}/{openid}/upload_prepare → upload_id + 各分片预签名 URL
+     *   2. 逐片 PUT 到 presigned_url
+     *   3. POST /v2/{users|groups}/{openid}/upload_part_finish 通知该片完成
+     *   4. POST /v2/{users|groups}/{openid}/files 带 upload_id 合并 → file_info
+     * 全程流式读写分片，内存只占一个分片（默认 5MB）。
+     */
+    private fun uploadFileInfoStream(kind: String, openid: String, name: String, src: java.io.File): String? {
+        val base = if (kind == "group") "/v2/groups/$openid" else "/v2/users/$openid"
+        return try {
+            val size = src.length()
+            val md5 = md5Of(src)
+            val sha1 = sha1Of(src)
+            val md5Head = md5OfHead(src, 10002432L)
+            val prep = JSONObject()
+                .put("file_type", 4)
+                .put("file_size", size.toString())
+                .put("file_name", name)
+                .put("md5", md5)
+                .put("sha1", sha1)
+                .put("md5_10m", md5Head)
+            val (pc, pt) = postJson(base + "/upload_prepare", prep.toString())
+            if (pc !in 200..299) {
+                Logs.warn("[发文件] 预上传失败 HTTP $pc：${pt.take(200)}")
+                return null
+            }
+            val pj = try {
+                JSONObject(pt)
+            } catch (_: Exception) {
+                Logs.warn("[发文件] 预上传响应解析失败：${pt.take(200)}")
+                return null
+            }
+            val uploadId = pj.optString("upload_id")
+            val parts = pj.optJSONArray("parts")
+            if (uploadId.isBlank() || parts == null || parts.length() == 0) {
+                Logs.warn("[发文件] 预上传未返回分片信息：${pt.take(200)}")
+                return null
+            }
+            Logs.info("[发文件] 预上传成功：upload_id=$uploadId，分片 ${parts.length()} 个")
+            val total = parts.length()
+            java.io.RandomAccessFile(src, "r").use { raf ->
+                for (i in 0 until total) {
+                    val p = parts.getJSONObject(i)
+                    val idx = p.optInt("index", i)
+                    val url = p.optString("presigned_url")
+                    // 分片大小按实际剩余计算，末片可能不足 block_size
+                    val partSize = minOf(
+                        p.optString("block_size").toLongOrNull() ?: (size / total + 1),
+                        size - raf.filePointer,
+                    )
+                    if (url.isBlank() || partSize <= 0) continue
+                    val buf = ByteArray(partSize.toInt())
+                    raf.readFully(buf)
+                    val ok = putPart(url, buf)
+                    if (!ok) {
+                        Logs.warn("[发文件] 分片 ${idx + 1}/$total 上传失败，终止")
+                        return null
+                    }
+                    val fin = JSONObject()
+                        .put("upload_id", uploadId)
+                        .put("part_index", idx)
+                        .put("block_size", partSize.toString())
+                        .put("md5", md5OfBytes(buf))
+                    val (fc, ft) = postJson(base + "/upload_part_finish", fin.toString())
+                    if (fc !in 200..299) {
+                        Logs.warn("[发文件] 分片 ${idx + 1}/$total 确认失败 HTTP $fc：${ft.take(150)}")
+                        return null
+                    }
+                    Logs.info("[发文件] 分片 ${idx + 1}/$total 完成（${partSize / 1024}KB）")
+                }
+            }
+            // 合并
+            val merge = JSONObject()
+                .put("file_type", 4)
+                .put("file_name", name)
+                .put("upload_id", uploadId)
+            val (mc, mt) = postJson(base + "/files", merge.toString())
+            if (mc !in 200..299) {
+                Logs.warn("[发文件] 合并失败 HTTP $mc：${mt.take(200)}")
+                return null
+            }
+            val info = try {
+                JSONObject(mt).optString("file_info")
+            } catch (_: Exception) {
+                ""
+            }
+            if (info.isBlank()) {
+                Logs.warn("[发文件] 合并成功但无 file_info：${mt.take(200)}")
+                return null
+            }
+            info
+        } catch (t: Throwable) {
+            Logs.warn("[发文件] 上传异常：${t.javaClass.simpleName} ${t.message}")
+            null
+        }
+    }
+
+    /** 发上报请求，返回 (状态码, 响应体) */
+    private fun postJson(path: String, body: String): Pair<Int, String> = try {
+        val req = Request.Builder()
+            .url(restBase + path)
+            .header("Authorization", "QQBot " + getToken())
+            .post(RequestBody.create(json, body))
+            .build()
+        http.newCall(req).execute().use { resp -> resp.code to (resp.body?.string().orEmpty()) }
+    } catch (t: Throwable) {
+        Logs.warn("[发文件] 请求异常 ${t.javaClass.simpleName}：${t.message}")
+        (-1) to ""
+    }
+
+    /** PUT 单个分片到预签名 URL，重试 3 次 */
+    private fun putPart(url: String, data: ByteArray): Boolean {
+        var attempt = 0
+        while (attempt < 3) {
+            attempt++
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .put(RequestBody.create("application/octet-stream".toMediaType(), data))
+                    .build()
+                val code = http.newCall(req).execute().use { it.code }
+                if (code in 200..299) return true
+                Logs.warn("[发文件] 分片 PUT 失败 HTTP $code（第 $attempt/3 次）")
+            } catch (t: Throwable) {
+                Logs.warn("[发文件] 分片 PUT 异常 ${t.javaClass.simpleName}：${t.message}（第 $attempt/3 次）")
+            }
+            if (attempt < 3) Thread.sleep(1000L * attempt)
+        }
+        return false
+    }
+
+    /** 文件整体 MD5（分块读，不整包进内存） */
+    private fun md5Of(f: java.io.File): String = digestOf(f, "MD5", f.length())
+
+    private fun sha1Of(f: java.io.File): String = digestOf(f, "SHA-1", f.length())
+
+    private fun md5OfHead(f: java.io.File, n: Long): String = digestOf(f, "MD5", minOf(n, f.length()))
+
+    private fun digestOf(f: java.io.File, algo: String, limit: Long): String {
+        val md = java.security.MessageDigest.getInstance(algo)
+        f.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            var left = limit
+            while (left > 0) {
+                val n = input.read(buf, 0, minOf(buf.size.toLong(), left).toInt())
+                if (n < 0) break
+                md.update(buf, 0, n)
+                left -= n
+            }
+        }
+        return md.digest().joinToString("") { String.format("%02x", it) }
+    }
+
+    private fun md5OfBytes(b: ByteArray): String =
+        java.security.MessageDigest.getInstance("MD5").digest(b).joinToString("") { String.format("%02x", it) }
+
     /** 发图（拉图+发图一体）：先从 url 下载图片（拉图），成功再以“图片消息”发出（发图）。返回是否成功 */
     fun sendImageFromUrl(kind: String, openid: String, url: String): Boolean {
         val bytes = fetchImageBytes(url) ?: return false
