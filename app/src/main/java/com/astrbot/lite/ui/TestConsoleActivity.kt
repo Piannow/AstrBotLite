@@ -832,8 +832,47 @@ class TestConsoleActivity : Activity() {
             .setTitle("切换会话")
             .setItems(names) { _, which -> selectConv(list[which]) }
             .setPositiveButton("新建对话") { _, _ -> showNewConvDialog() }
+            .setNeutralButton("删除会话") { _, _ -> showDeleteConvDialog(list) }
             .setNegativeButton("取消", null)
             .show()
+    }
+
+    /** 删除会话（1.7.453）：从内存和磁盘一起移除，删当前会话时自动切到别的会话 */
+    private fun showDeleteConvDialog(list: List<Conv>) {
+        if (list.isEmpty()) return
+        val names = list.map { it.title + "（" + it.messages.size + " 条）" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("选择要删除的会话")
+            .setItems(names) { _, which ->
+                val target = list[which]
+                AlertDialog.Builder(this)
+                    .setTitle("删除会话")
+                    .setMessage("确定删除「${target.title}」及其 ${target.messages.size} 条消息？删除后不可恢复。")
+                    .setPositiveButton("删除") { _, _ -> deleteConv(target) }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun deleteConv(target: Conv) {
+        convs.remove(target)
+        if (current === target) {
+            current = null
+            quoted = null
+            atBot = false
+            val next = convs.lastOrNull { it.kind == filterKind }
+            if (next != null) {
+                selectConv(next)
+            } else {
+                // 该环境下已没有会话：建一个默认的，保证界面可用
+                val c = newConv(filterKind, defaultId(filterKind), "我")
+                selectConv(c)
+            }
+        }
+        saveState()
+        Logs.info("[测试] 已删除会话：${target.title}")
     }
 
     /** 新建对话：先问环境（私聊/群聊），再按环境问对应信息 */

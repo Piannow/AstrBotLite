@@ -419,6 +419,60 @@ class ModelTab(private val act: Activity) : LinearLayout(act) {
         dlg.show()
     }
 
+    /**
+     * 1.7.453：输入框右侧带「粘贴」按钮（从剪贴板一键填入 Base URL / API Key）。
+     * 手机/WSA 上手动敲长 URL 和密钥太慢，键盘也没有可靠的粘贴入口，这里直接读剪贴板。
+     */
+    private fun inputWithPaste(et: EditText): View {
+        val row = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(
+            et,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            },
+        )
+        row.addView(
+            Button(context).apply {
+                text = "粘贴"
+                textSize = 12f
+                minWidth = 0
+                minHeight = 0
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                isFocusable = true
+                isFocusableInTouchMode = true
+                DpadFocus.highlight(this)
+                clickOnTouch(this)
+                setOnClickListener {
+                    val text = clipboardText()
+                    if (text.isNullOrBlank()) {
+                        Toast.makeText(act, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                    } else {
+                        et.setText(text.trim())
+                        et.setSelection(et.text.length)
+                        Toast.makeText(act, "已粘贴", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+        )
+        return row
+    }
+
+    /** 读剪贴板首项文本；无权限/空内容返回 null */
+    private fun clipboardText(): String? {
+        return try {
+            val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            val clip = cm?.primaryClip
+            if (clip == null || clip.itemCount <= 0) null
+            else clip.getItemAt(0)?.coerceToText(act)?.toString()
+        } catch (t: Throwable) {
+            Logs.warn("[模型] 读取剪贴板失败：" + t.message)
+            null
+        }
+    }
+
     private fun showProviderDialog(existing: AiPoolEntry?) {
         val etName = EditText(context).apply {
             hint = "供应商名称（如：我的 DeepSeek）"
@@ -658,9 +712,9 @@ class ModelTab(private val act: Activity) : LinearLayout(act) {
         col.addView(label("名称"))
         col.addView(etName)
         col.addView(label("Base URL"))
-        col.addView(etBase)
+        col.addView(inputWithPaste(etBase))
         col.addView(label("API Key"))
-        col.addView(etKey)
+        col.addView(inputWithPaste(etKey))
         col.addView(label("模型（多选，勾选后保存）"))
         col.addView(addedHint)
         col.addView(headRow)
