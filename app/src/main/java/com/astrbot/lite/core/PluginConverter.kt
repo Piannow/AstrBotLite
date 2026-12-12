@@ -36,6 +36,8 @@ object PluginConverter {
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
+        // 1.7.425：插件包从 github/codeload 下载，走内置可达 IP，避免 DNS 污染到极慢地址
+        .dns(DnsOverride)
         .build()
 
     /** 转换结果；assets 为随插件一起持久化的二进制资产（相对路径 → 字节，render 型底图/字体用） */
@@ -53,6 +55,8 @@ object PluginConverter {
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
+        // 市场地址里含 raw.githubusercontent.com，同样需要内置可达 IP
+        .dns(DnsOverride)
         .build()
 
     fun initCache(dir: java.io.File) {
@@ -61,17 +65,25 @@ object PluginConverter {
 
     /** 短超时单地址拉取；失败返回 null（不抛） */
     private fun downloadMarket(url: String): String? = try {
+        val t0 = System.currentTimeMillis()
         val resp = marketHttp.newCall(
             Request.Builder().url(url).header("User-Agent", "AstrBotLite/1.0").build(),
         ).execute()
         if (!resp.isSuccessful) {
             Logs.warn("市场 HTTP ${resp.code}: ${url.take(80)}")
+            DownloadLog.fail("市场 JSON", "HTTP ${resp.code}")
             null
         } else {
-            resp.body?.string()
+            val text = resp.body?.string()
+            // 1.7.433：市场 JSON 体积大（2000+ 条），下载耗时/体积进日志便于排查「加载太久」
+            if (text != null) {
+                DownloadLog.finish("市场 JSON", text.toByteArray().size.toLong(), System.currentTimeMillis() - t0)
+            }
+            text
         }
     } catch (e: Exception) {
         Logs.warn("市场拉取失败 ${url.take(80)}: ${e.message}")
+        DownloadLog.fail("市场 JSON", e.message?.take(60) ?: "异常")
         null
     }
 
@@ -162,22 +174,28 @@ object PluginConverter {
      *  1.7.299：失败不再静默——记录 HTTP 状态/异常原因，并对瞬时网络错误重试一次。 */
     fun download(url: String, onProgress: ((Long, Long) -> Unit)? = null): ByteArray? {
         var lastMsg = "连接失败"
+        // 1.7.433：统一下载进度日志（~1 秒一条，含速度），便于在运行日志里看下载是否卡住
+        val tag = url.substringAfter("://").substringBefore("/").ifBlank { "文件" }
         for (attempt in 1..2) {
+            if (attempt == 1) DownloadLog.start(tag)
+            val t0 = System.currentTimeMillis()
             try {
                 val req = Request.Builder().url(url).header("User-Agent", "AstrBotLite/1.0 (Android)").build()
                 http.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
                         lastMsg = "HTTP ${resp.code}"
                         Logs.warn("[下载] $lastMsg：${url.take(110)}")
+                        DownloadLog.fail(tag, lastMsg)
                         return null
                     }
                     val body = resp.body ?: run {
                         lastMsg = "响应为空"
+                        DownloadLog.fail(tag, lastMsg)
                         return null
                     }
                     val total = body.contentLength()
                     val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(16 * 1024)
+                    val buf = ByteArray(64 * 1024)
                     body.byteStream().use { input ->
                         var n: Int
                         var done = 0L
@@ -185,19 +203,23 @@ object PluginConverter {
                             out.write(buf, 0, n)
                             done += n
                             onProgress?.invoke(done, total)
+                            DownloadLog.progress(tag, done, total)
                         }
                     }
                     val bytes = out.toByteArray()
                     if (bytes.isEmpty()) {
                         lastMsg = "下载内容为空"
                         Logs.warn("[下载] $lastMsg：${url.take(110)}")
+                        DownloadLog.fail(tag, lastMsg)
                         return null
                     }
+                    DownloadLog.finish(tag, bytes.size.toLong(), System.currentTimeMillis() - t0)
                     return bytes
                 }
             } catch (e: Exception) {
                 lastMsg = e.message?.take(80) ?: e.javaClass.simpleName
                 Logs.warn("[下载] 第 $attempt/2 次失败（$lastMsg）：${url.take(110)}")
+                DownloadLog.fail(tag, lastMsg)
             }
         }
         lastPackageError = lastMsg
@@ -274,13 +296,16 @@ object PluginConverter {
     // ---------------- GitHub 镜像（类 AstrBot：检测镜像延迟、选镜像安装） ----------------
     data class GhMirror(val name: String, val prefix: String)
 
-    /** 镜像站清单：prefix 为空 = 官方直连；其余为「前缀 + GitHub 直链」式加速代理 */
+    /** 镜像站清单：prefix 为空 = 官方直连；其余为「前缀 + GitHub 直链」式加速代理。
+     *  1.7.425 实测（同一网络下载 828KB 归档）：直连 codeload ≈230–400KB/s 最快，
+     *  gh-proxy.com ≈74KB/s 可用，ghfast.top / github.moeyy.xyz 连不上。
+     *  兜底顺序按实测调整：可用的排前面，避免失败候选白等超时。 */
     val GH_MIRRORS = listOf(
         GhMirror("直连", ""),
-        GhMirror("ghproxy.net", "https://ghproxy.net/"),
         GhMirror("gh-proxy.com", "https://gh-proxy.com/"),
-        GhMirror("ghfast.top", "https://ghfast.top/"),
+        GhMirror("ghproxy.net", "https://ghproxy.net/"),
         GhMirror("ghproxy.cn", "https://ghproxy.cn/"),
+        GhMirror("ghfast.top", "https://ghfast.top/"),
         GhMirror("github.moeyy.xyz", "https://github.moeyy.xyz/"),
     )
 

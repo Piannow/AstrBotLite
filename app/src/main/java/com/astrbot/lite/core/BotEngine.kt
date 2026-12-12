@@ -273,7 +273,35 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
             asyncReplyWith(sessionKey, text, imageUrl)
         }
         // 1.7.322：Python 插件 context.send_message / event.send 的主动发送通道
-        PyBridge.chainSender = { sessionKey, partsJson -> sendPluginChain(sessionKey, partsJson) }
+        PyBridge.chainSender = { sessionKey, partsJson ->
+            // 1.7.432：测试台没有真实发送通道。若干插件用 event.send() 主动发消息
+            // （JM-Cosmos 的自动撤回就走这条），旧版这里会把「文本」当成功返回，
+            // 导致文件段落被吞、测试台完全看不到产物。测试模式下直接返回 false，
+            // 让垫片把段落并入本轮回复，交给 deliverParts 的测试分支渲染。
+            if (!testMode) sendPluginChain(sessionKey, partsJson) else false
+        }
+        // 1.7.434：插件 async generator 的中间进度文本 → 即时投递（测试台进控制台，真实环境发 QQ）
+        PyBridge.textNotifier = { sessionKey, text ->
+            val kind = sessionKey.substringBefore(':')
+            val openid = sessionKey.substringAfter(':')
+            when {
+                testMode -> {
+                    PluginManager.testNotify?.invoke(sessionKey, text)
+                    emitChat(ChatEntry("bot", text, System.currentTimeMillis(), sessionKey))
+                    true
+                }
+                kind.isNotBlank() && openid.isNotBlank() -> {
+                    val c = client
+                    if (c == null) {
+                        false
+                    } else {
+                        c.sendText(kind, openid, text)
+                        true
+                    }
+                }
+                else -> false
+            }
+        }
     }
 
     /** Python 插件主动发送：解析 parts 并逐项发送（支持文本/图片/语音/视频，文件降级为链接） */
@@ -373,17 +401,41 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
     /** 下载插件给的媒体 URL（录音/视频），限制 24MB，避免把 32 位进程撑爆 */
     private fun downloadBytes(url: String): ByteArray? {
         if (url.isBlank() || !url.startsWith("http")) return null
+        val tag = "插件媒体 ${url.substringAfter("://").substringBefore("/")}"
+        val t0 = System.currentTimeMillis()
         return try {
             val req = okhttp3.Request.Builder().url(url).build()
             testImageHttp.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
+                if (!resp.isSuccessful) {
+                    DownloadLog.fail(tag, "HTTP ${resp.code}")
+                    return null
+                }
                 val body = resp.body ?: return null
-                if (body.contentLength() > 24L * 1024 * 1024) return null
-                val bytes = body.bytes()
+                if (body.contentLength() > 24L * 1024 * 1024) {
+                    DownloadLog.fail(tag, "超过 24MB 上限")
+                    return null
+                }
+                // 1.7.433：流式读 + 进度日志（旧版 body.bytes() 无任何进度，卡住时看不出在下载）
+                val total = body.contentLength()
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(64 * 1024)
+                body.byteStream().use { input ->
+                    var n: Int
+                    var done = 0L
+                    while (input.read(buf).also { n = it } > 0) {
+                        out.write(buf, 0, n)
+                        done += n
+                        DownloadLog.progress(tag, done, total)
+                        if (done > 24L * 1024 * 1024) return null
+                    }
+                }
+                val bytes = out.toByteArray()
+                DownloadLog.finish(tag, bytes.size.toLong(), System.currentTimeMillis() - t0)
                 if (bytes.size > 24 * 1024 * 1024) null else bytes
             }
         } catch (e: Exception) {
             Logs.warn("[插件发送] 下载媒体失败：${e.message}")
+            DownloadLog.fail(tag, e.message?.take(60) ?: "异常")
             null
         }
     }
@@ -1090,6 +1142,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
      * 旧版把图片统一拼成「🔗 url」文本，用户能看到链接但收不到图片。
      */
     private fun deliverParts(ev: QqMessageEvent, convKey: String, parts: List<PythonRuntime.PyPart>) {
+        Logs.info("[插件发送] parts=${parts.map { it.type }} testMode=$testMode")
         for (p in parts) {
             try {
                 when (p.type) {
@@ -1147,8 +1200,35 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                     "file" -> {
                         val name = p.name.ifBlank { "文件" }
                         val link = p.url.ifBlank { p.path }
+                        // 1.7.446：诊断——确认走到 file 分支、path 是什么、源文件是否存在
+                        Logs.info("[插件发送] file part name=$name path=${p.path} url=${p.url.take(80)} 存在=${java.io.File(p.path).isFile}")
                         if (link.isNotBlank()) {
-                            deliver(ev, "📎 $name\n$link", tts = false)
+                            if (testMode) {
+                                // 1.7.431：测试台没有真实上传通道，旧版直接 deliver() 导致
+                                // 「插件打包完成但界面什么都不显示」。这里把文件拷到可访问的
+                                // exports/ 并把路径作为气泡回执，测试台也能验收产物。
+                                val shown = try {
+                                    val src = java.io.File(p.path)
+                                    if (src.isFile) {
+                                        // 1.7.446：插件产物在 /data/data/<pkg>/files/...（内部私有目录），
+                                        // 旧版 catch 后静默回落成内部路径，用户在文件管理器里根本找不到。
+                                        // 这里补上诊断日志，失败时给出可读原因。
+                                        val dst = java.io.File(Storage.dir("exports"), src.name)
+                                        src.copyTo(dst, overwrite = true)
+                                        Logs.info("[临时文件] 已导出到 exports：${dst.absolutePath}（${dst.length() / 1024}KB）")
+                                        dst.absolutePath
+                                    } else {
+                                        Logs.warn("[临时文件] 源文件不存在，无法导出：${p.path}")
+                                        link
+                                    }
+                                } catch (t: Throwable) {
+                                    Logs.warn("[临时文件] 导出失败：${t.javaClass.simpleName} ${t.message}")
+                                    link
+                                }
+                                emitTestReply(ev, "📎 $name\n$shown")
+                            } else {
+                                deliver(ev, "📎 $name\n$link", tts = false)
+                            }
                         }
                     }
                 }

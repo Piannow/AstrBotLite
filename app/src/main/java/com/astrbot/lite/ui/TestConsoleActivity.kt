@@ -797,6 +797,13 @@ class TestConsoleActivity : Activity() {
             }
             .setNegativeButton("取消", null)
             .showFitted(this)
+            .let { dlg ->
+                // 1.7.423：单选/输入框默认没有可见焦点，遥控器用户看不出"光标"落在哪个控件上
+                dlg.window?.decorView?.let { root ->
+                    DpadFocus.apply(root)
+                    DpadFocus.markFocusOrder(root)
+                }
+            }
     }
 
     private fun clearContext() {
@@ -1063,13 +1070,15 @@ class TestConsoleActivity : Activity() {
                 handler.post { tvThinking.visibility = View.GONE }
             }
         }
+        // 1.7.430：超时从 120s 放宽到 600s——插件下载大本子/打包本来就超过两分钟，
+        // 旧值会在下载完成前取消任务，表现为「插件执行失败/文件发不出来」
         handler.postDelayed({
             if (!future.isDone) {
                 future.cancel(true)
-                Logs.warn("[测试] 消息处理超时（120s），已取消")
+                Logs.warn("[测试] 消息处理超时（600s），已取消")
                 handler.post { tvThinking.visibility = View.GONE }
             }
-        }, 120_000)
+        }, 600_000)
     }
 
     /** 引擎产生回复 → 落到对应会话的气泡里（按 convKey 匹配，避免串会话） */

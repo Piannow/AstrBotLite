@@ -29,8 +29,31 @@ object WebConverter {
     /** 转换期生成的适配页面副本目录（相对插件根） */
     const val ADAPT_DIR = "adapted"
 
+    /** 适配代数：适配样式表内容变化时 +1，旧版适配副本会被判定过期并自动重建 */
+    const val ADAPT_VERSION = "2"
+
     /** 适配标记：页面已由转换链路适配，运行时不再重复注入静态样式 */
-    const val ADAPT_MARKER = "<!--astrlite-web-adapted:1-->"
+    const val ADAPT_MARKER = "<!--astrlite-web-adapted:2-->"
+
+    /**
+     * 触屏基础 CSS（1.7.422，按 mobile-native 基线；转换期烘焙与运行时兜底共用同一份，避免两处漂移）：
+     * ① 去浏览器接口痕迹：点按高亮、横屏字体膨胀、整页橡皮筋/下拉刷新；
+     * ② 控件 touch-action 消除「等双击缩放」造成的点击延迟；
+     * ③ 控件禁止选中/长按弹菜单——本 App 用长按持续滚动页面，选中按钮文字会打断滚动；
+     * ④ 既然去掉了系统点按高亮，就必须补 :active 按压反馈，否则按下毫无反馈。
+     * 刻意不做：input 16px（iOS 才自动放大输入框，Android WebView 无此行为，强改会破坏插件字号）；
+     * 100dvh（WebView 内没有地址栏，视口高度就是可视区）；viewport-fit（需配套安全区布局才有意义）。
+     */
+    const val ADAPT_CSS = "html{-webkit-text-size-adjust:100%;-webkit-tap-highlight-color:transparent;overscroll-behavior:none;}" +
+        "body{overscroll-behavior:none;}" +
+        "*:focus{outline:none!important;}" +
+        "button:focus,a:focus,[tabindex]:focus{outline:none!important;}" +
+        "button,a,[role=button],[role=tab],[role=menuitem],input,select,textarea,label{touch-action:manipulation;}" +
+        "button,[role=button],[role=tab],[role=menuitem],.btn{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}" +
+        "@media (pointer:coarse){button:active,[role=button]:active,a:active{filter:brightness(.9);}}" +
+        "@media (max-width:600px){html,body{max-width:100%!important;overflow-x:hidden!important;}" +
+        "img,video{max-width:100%!important;height:auto!important;}" +
+        "table{max-width:100%!important;display:block;overflow-x:auto!important;}}"
 
     private const val MAX_FILE_BYTES = 2L * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 12L * 1024 * 1024
@@ -277,13 +300,18 @@ object WebConverter {
                 Logs.warn("[Web转换] 页面适配失败 ${f.name}: ${e.message}")
             }
         }
+        try {
+            outRoot.mkdirs()
+            File(outRoot, ".adaptver").writeText(ADAPT_VERSION, Charsets.UTF_8)
+        } catch (_: Exception) {
+        }
         return count
     }
 
     /**
      * 单页静态适配（转换期执行；运行时 inject 检测到 [ADAPT_MARKER] 会跳过重复注入）：
      * ① viewport 统一 width=device-width（手机按屏宽重排；宽屏也按窗口宽度渲染）；
-     * ② 注入静态样式：去触摸焦点环/橙色高亮、窄屏下图片/表格/页面防横向溢出；
+     * ② 注入触屏基础样式 [ADAPT_CSS]：按压反馈、点按零延迟、控件禁选中、窄屏防溢出；
      * ③ 外链按 manifest 改写为本地虚拟路径（离线）。
      */
     fun adaptHtml(html: String, manifest: Map<String, String> = emptyMap()): String {
@@ -300,11 +328,7 @@ object WebConverter {
                 "<head><meta name=\"viewport\" content=\"$vp\">",
             )
         }
-        val style = "<style>*:focus{outline:none!important;-webkit-tap-highlight-color:transparent;}" +
-            "button:focus,a:focus,[tabindex]:focus{outline:none!important;}" +
-            "@media (max-width:600px){html,body{max-width:100%!important;overflow-x:hidden!important;}" +
-            "img,video{max-width:100%!important;height:auto!important;}" +
-            "table{max-width:100%!important;display:block;overflow-x:auto!important;}}</style>"
+        val style = "<style>$ADAPT_CSS</style>"
         val head = Regex("""<head[^>]*>""", RegexOption.IGNORE_CASE).find(out)
         out = if (head != null) {
             out.substring(0, head.range.last + 1) + ADAPT_MARKER + style + out.substring(head.range.last + 1)
@@ -314,14 +338,17 @@ object WebConverter {
         return out
     }
 
-    /** WebView 侧读取转换期生成的适配副本；源文件比副本新（插件更新）时返回 null，回退原文+运行时适配 */
+    /** WebView 侧读取转换期生成的适配副本；源文件比副本新（插件更新）或副本为旧代数时返回 null，回退原文+运行时适配 */
     fun readAdapted(pluginRoot: File, relPath: String): String? {
         return try {
             val adapted = File(File(File(pluginRoot, CACHE_DIR), ADAPT_DIR), relPath)
             if (!adapted.isFile) return null
             val src = File(pluginRoot, relPath)
             if (src.isFile && src.lastModified() > adapted.lastModified()) return null
-            adapted.readText(Charsets.UTF_8)
+            val text = adapted.readText(Charsets.UTF_8)
+            // 代号不匹配（升级前生成的产物）按缺失处理，交由 ensureAdapted 用新样式重建
+            if (!text.contains(ADAPT_MARKER)) return null
+            text
         } catch (_: Exception) {
             null
         }
@@ -351,7 +378,14 @@ object WebConverter {
                 }
                 return if (relRoot.isBlank()) inner else File(relRoot, inner).path
             }
-            val stale = try {
+            // 适配代数不一致（升级前生成的产物）→ 整体重建，保证新样式对所有插件生效
+            val verOk = try {
+                val ver = File(outRoot, ".adaptver")
+                ver.isFile && ver.readText(Charsets.UTF_8).trim() == ADAPT_VERSION
+            } catch (_: Exception) {
+                false
+            }
+            val stale = !verOk || try {
                 !outRoot.isDirectory || webRoot.walkTopDown()
                     .filter { it.isFile && (it.name.endsWith(".html", true) || it.name.endsWith(".htm", true)) }
                     .any { src ->

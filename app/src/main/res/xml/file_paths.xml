@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider 可共享路径（1.7.423）：
+  1.7.422 及之前 ConfigExport 已调用 FileProvider.getUriForFile("com.astrbot.lite.fileprovider")，
+  但清单里没有对应 provider 声明，导出配置后「分享」必然抛
+  「Couldn't find meta-data for provider with authority com.astrbot.lite.fileprovider」。
+  导出目录由 Storage.resolveRoot 决定，可能是 Android/data/<包名> 或其 files/ 子目录，
+  极端情况回退公共下载目录或内部 filesDir，下面四条都要覆盖。
+-->
+<paths>
+    <!-- Storage 的两种外部布局：Android/data/<包名> 与 Android/data/<包名>/files -->
+    <external-path
+        name="app_ext_data"
+        path="Android/data/com.astrbot.lite" />
+    <!-- 极端兜底：公共下载目录 AstrBotLite/ -->
+    <external-path
+        name="public_downloads"
+        path="Download/AstrBotLite" />
+    <!-- 内部存储兜底（Storage 不可写时写到 filesDir） -->
+    <files-path
+        name="internal_files"
+        path="." />
+    <cache-path
+        name="internal_cache"
+        path="." />
+</paths>

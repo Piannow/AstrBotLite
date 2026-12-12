@@ -62,6 +62,24 @@ def _drain_logs_json():
     return out
 
 
+_MISSING_ATTRS = set()
+_MISSING_ATTR_BUDGET = [80]
+
+
+def _note_missing_attr(name):
+    """记录一次「插件访问了垫片未实现的属性」（桩对象会静默吞掉调用，文件就是这样丢的）。
+    同一个名字只记一次，且最多 80 条，避免刷屏。"""
+    try:
+        if name in _MISSING_ATTRS or _MISSING_ATTR_BUDGET[0] <= 0:
+            return
+        _MISSING_ATTRS.add(name)
+        _MISSING_ATTR_BUDGET[0] -= 1
+        print("[astrbot-lite] [缺属性] %s" % name)
+        _capture_log("[缺属性] %s（已用桩对象兜底，调用不会生效）" % name)
+    except Exception:
+        pass
+
+
 def _format_import_error(tb_text):
     """把完整 traceback 压成可读摘要（1.7.296）：异常类型/消息 + 关键栈帧。
 
@@ -203,6 +221,13 @@ class _Event:
         # 1.7.298：插件主动调用 event.send() 的内容暂存这里，dispatch 结束统一兜底回复，
         # 避免旧版空实现把主动发送的消息静默丢弃（"能加载但没反应"的黑盒）。
         self._pending_sends = []
+        # 1.7.429：event.send() 走兜底路径时暂存的富媒体段落（文件/图片等）。
+        # 旧版兜底只拼文字，插件主动发文件在测试台或主动通道失败时会整条丢失。
+        self._pending_parts = []
+        # 1.7.437：已实时推送的进度条数。必须在这里显式初始化：
+        # _Event.__getattr__ 会给任何不存在的属性返回一个桩对象，
+        # getattr(ev, "_streamed_count", 0) 拿到的不是 0 而是桩，int() 直接 TypeError。
+        self._streamed_count = 0
         # 原始字段字典（event.get 优先从这里取，如 post_type/message_type）
         raw_payload = payload.get("raw")
         self.raw = raw_payload if isinstance(raw_payload, dict) else {}
@@ -243,6 +268,7 @@ class _Event:
         不再把图片/语音统一降级成「🔗 url」文本。"""
         texts, images, rows, parts = [], [], [], []
         try:
+            logger.info("[chain_result] 组件=%s" % [type(x).__name__ for x in (chain or [])])
             for item in (chain or []):
                 _component_parts(item, parts, rows)
             for p in parts:
@@ -315,22 +341,39 @@ class _Event:
             src = a[0] if a else k.get("message_chain")
             parts = _chain_parts(src)
             key = _session_to_key(getattr(self, "unified_msg_origin", "") or self.session)
+            # 1.7.439：诊断——插件主动发东西时，parts 到底是什么（文件段落丢失只能靠这行定位）
+            logger.info("[event.send] 组件=%s key=%s" % (
+                [p.get("type") for p in (parts or [])], key or "(空)"))
             if parts and key and _java_send_parts(key, parts):
                 _capture_log("[event.send] 已通过主动通道发送 %d 个 part" % len(parts))
                 return None
             reply, rows, _parts = _split_result(src)
+            logger.info("[event.send] 解析结果: 文本=%r 富媒体=%s" % (
+                (reply or "")[:60], [p.get("type") for p in (_parts or [])]))
             if reply:
-                self._pending_sends.append(reply)
+                # 1.7.435：进度文本实时推送（测试台进控制台 / 真实环境发 QQ），
+                # 否则插件的「下载中 x/y」要等整个命令结束才一次性出现
+                if not _java_notify_text(self, reply):
+                    self._pending_sends.append(reply)
                 for r in (rows or []):
                     self._pending_sends.append(str(r))
                 _capture_log("[event.send] " + reply[:200])
+            # 1.7.429：主动通道没送出去时，富媒体段落不能丢——暂存后并入本轮回复
+            for _p in (_parts or []):
+                if _p.get("type") in ("image", "record", "video", "file"):
+                    self._pending_parts.append(_p)
+                    logger.info("[event.send] 富媒体段落转入本轮回复: %s" % _p.get("type"))
         except Exception:
-            pass
+            logger.warning("[event.send] 异常: %s" % traceback.format_exc(limit=3))
         return None
 
     def __getattr__(self, n):
         if n.startswith("__"):
             raise AttributeError(n)
+        # 1.7.440：诊断——插件调用本垫片没实现的事件方法时会被桩对象静默吞掉
+        # （JM-Cosmos 发送产物 zip 就是这样丢的）。把缺失的属性名打出来，一眼定位。
+        if not n.startswith("_"):
+            _note_missing_attr("event." + n)
         return _any_stub_type("event." + n)
 
 class _Result:
@@ -570,7 +613,14 @@ class _PlatformFacade(_AwaitableSelf):
     async def send_by_session(self, session, message_chain, *a, **k):
         key = _session_to_key(session)
         parts = _chain_parts(message_chain)
-        return bool(key and parts and _java_send_parts(key, parts))
+        logger.info("[send] platform.send_by_session key=%s 组件=%s" % (
+            key or "(空)", [p.get("type") for p in (parts or [])]))
+        if key and parts and _java_send_parts(key, parts):
+            return True
+        # 1.7.443：主动通道不可用（测试台/未连接）时旧版直接返回 False，
+        # 插件发出的文件/图片静默消失（JM-Cosmos 的产物 zip 就走这里）。
+        _fallback_deliver(key, parts)
+        return False
 
     def __getattr__(self, n):
         if n.startswith("__"):
@@ -1252,6 +1302,7 @@ class _BotFacade:
     def __getattr__(self, n):
         if n.startswith("__"):
             raise AttributeError(n)
+        _note_missing_attr("bot." + n)
         return _any_stub_type("bot." + n)
 
 
@@ -1273,7 +1324,15 @@ async def _bot_call_action(action, params):
             name = str(params.get("name") or "文件")
             furl = str(params.get("file") or "")
             if key and furl:
-                _java_send_parts(key, [{"type": "text", "text": "📎 %s\n%s" % (name, furl)}])
+                # 1.7.442：按真实文件段落投递（旧版拼成一句「📎 名称/路径」文本，
+                # 测试台 kk 里既拿不到文件、真实环境也发不出去）
+                part = {"type": "file", "name": name}
+                if furl.startswith(("http://", "https://")):
+                    part["url"] = furl
+                else:
+                    part["path"] = furl
+                if not _java_send_parts(key, [part]):
+                    _fallback_deliver(key, [part])
             return None
         if act in ("get_group_list", "get_group_member_list", "get_friend_list"):
             return []
@@ -1283,6 +1342,7 @@ async def _bot_call_action(action, params):
             return {}
     except Exception:
         pass
+    logger.info("[bot] call_action 未处理: %s %s" % (act, str(params)[:120]))
     return None
 
 
@@ -1314,6 +1374,127 @@ def _java_send_parts(session_key, parts):
     except Exception:
         logger.warning("[send] PyBridge 调用失败: %s" % traceback.format_exc(limit=1))
         return False
+
+
+_notify_warned = [False]
+_notify_fail_warned = [False]
+_notify_err_warned = [False]
+
+
+def _java_notify_key(key, text):
+    """按键直接推送一条文本（进度泵用，不依赖 event 对象）。"""
+    try:
+        bridge = _py_bridge()
+        if not bridge or not key or not text:
+            return False
+        return bool(bridge.notifyText(str(key), str(text)))
+    except Exception:
+        return False
+
+
+# 当前正在处理的 dispatch 事件（context.send_message 兜底投递时挂载富媒体段落用）
+_CURRENT_EV = [None]
+# 兜底文本的节流表：key → 上次推送时间（进度类短文本 2.5s 内只推一条，避免刷屏）
+_FALLBACK_LAST = {}
+
+
+def _fallback_deliver(key, parts):
+    """主动发送通道不可用（测试台/未连接）时的兜底：
+    文本走实时通道，图片/语音/视频/文件段落并入本轮回复，避免插件发的东西静默消失。"""
+    try:
+        ev = _CURRENT_EV[0]
+        texts, media = [], []
+        for p in (parts or []):
+            t = p.get("type")
+            if t == "text":
+                if p.get("text"):
+                    texts.append(str(p["text"]))
+            elif t in ("image", "record", "video", "file"):
+                media.append(p)
+        if texts:
+            txt = "\n".join(texts)
+            now = time.time()
+            last = _FALLBACK_LAST.get(key)
+            # 短文本视为进度刷新，节流；长文本（最终说明）不节流
+            if last and now - last < 2.5 and len(txt) < 60:
+                pass
+            else:
+                _FALLBACK_LAST[key] = now
+                if not _java_notify_key(key, txt) and ev is not None:
+                    try:
+                        ev._pending_sends.append(txt)
+                    except Exception:
+                        pass
+        if media:
+            if ev is None:
+                logger.warning("[send] 主动通道不可用且没有可挂载的事件，%d 个段落丢失" % len(media))
+            else:
+                try:
+                    ev._pending_parts.extend(media)
+                    logger.info("[send] 主动通道不可用 → %d 个富媒体段落转入本轮回复: %s" % (
+                        len(media), [p.get("type") for p in media]))
+                except Exception:
+                    pass
+    except Exception:
+        logger.warning("[send] 兜底投递异常: %s" % traceback.format_exc(limit=3))
+
+
+def _java_notify_text(ev, text):
+    """1.7.434：把插件生成器的中间进度文本即时推给界面（测试台控制台 / 真实 QQ）。"""
+    try:
+        bridge = _py_bridge()
+        # 1.7.439：原来只判 is None，而 _py_bridge() 失败时返回的是 False，
+        # 于是走到 bridge.notifyText 抛 AttributeError 又被下面 except 静默吞掉——
+        # 表现就是「进度一条都没有，最后整段文本一次性出现」。改成假值判断 + 一次性告警。
+        if not bridge:
+            if not _notify_warned[0]:
+                _notify_warned[0] = True
+                logger.warning("[notify] PyBridge 不可用：插件进度会攒到命令结束才出现")
+            return False
+        if not text:
+            return False
+        key = _session_to_key(getattr(ev, "unified_msg_origin", "") or getattr(ev, "session", ""))
+        if not key:
+            raw = str(getattr(ev, "session", "") or "").strip()
+            if raw and ":" not in raw:
+                key = "c2c:" + raw
+        if not key:
+            return False
+        ok = bool(bridge.notifyText(str(key), str(text)))
+        if not ok and not _notify_fail_warned[0]:
+            _notify_fail_warned[0] = True
+            logger.warning("[notify] 进度推送被拒绝（key=%s）：界面可能收不到中间进度" % key)
+        return ok
+    except Exception:
+        if not _notify_err_warned[0]:
+            _notify_err_warned[0] = True
+            logger.warning("[notify] 进度推送异常: %s" % traceback.format_exc(limit=3))
+        return False
+
+
+async def _drain_stream(g, ev):
+    """1.7.434：边消费异步生成器边把文本进度推给界面，返回全部产出。
+
+    旧实现用 _await_if_needed 一次性 drain，插件先 yield「开始下载」再耗几十秒下载，
+    用户要等全部结束才看到第一句话，表现成「点了没反应」。
+    """
+    out = []
+    streamed = 0
+    async for it in g:
+        try:
+            txt = _split_result(it)[0]
+            if txt and _java_notify_text(ev, txt):
+                streamed += 1
+        except Exception:
+            pass
+        out.append(it)
+    try:
+        # 用 __dict__ 取：_Event.__getattr__ 会为缺失属性返回桩对象，getattr 默认值不生效
+        _d = getattr(ev, "__dict__", None) or {}
+        ev._streamed_count = int(_d.get("_streamed_count", 0)) + streamed
+    except Exception:
+        pass
+    return out
 
 
 def _session_to_key(session):
@@ -1616,7 +1797,15 @@ class _PluginCtx:
         if not key:
             logger.warning("[send] 无法解析会话地址：%s" % str(session)[:120])
             return False
-        return _java_send_parts(key, parts)
+        logger.info("[send] context.send_message key=%s 组件=%s" % (
+            key, [p.get("type") for p in (parts or [])]))
+        if _java_send_parts(key, parts):
+            return True
+        # 1.7.439：主动通道不可用（测试台 / 未连接）时不能把内容丢掉——
+        # JM-Cosmos 就是用 context.send_message 发产物 zip 的，旧版这里直接 return False，
+        # 于是「下载完成、文件却没出现」。这里文本走实时通道、媒体段落并入本轮回复。
+        _fallback_deliver(key, parts)
+        return False
 
     def get_platform_inst(self, platform_id=None, *a, **k):
         return _PlatformFacade(platform_id)
@@ -2332,7 +2521,30 @@ class _StarBase:
         return await HTML_RENDERER.render_custom_template(tmpl, data, return_url)
 
 
-class _Image:
+# ---- 消息组件：补齐官方 core.message.components 的常用类型（1.7.301） ----
+class _BaseMessageComponent:
+    """轻量消息组件基类：位置参数按官方常见字段落位，其余 kwargs 存属性。
+
+    1.7.444：所有组件都必须继承它——插件常用 `isinstance(x, BaseMessageComponent)`
+    过滤消息链（JM-Cosmos 发产物 zip 时就是这样），旧版 File/Image 等是裸类，
+    过滤后链变空 → chain_result([]) → 文件静默消失。
+    """
+    _POS_FIELDS = ("file", "url", "text", "qq", "name", "uin")
+
+    def __init__(self, *a, **k):
+        for i, key in enumerate(self._POS_FIELDS):
+            if i < len(a):
+                setattr(self, key, a[i])
+        for key, val in k.items():
+            setattr(self, key, val)
+
+    def __getattr__(self, n):
+        if n.startswith("__"):
+            raise AttributeError(n)
+        return _any_stub_type("message_component." + n)
+
+
+class _Image(_BaseMessageComponent):
     """astrbot.api.all.Image：消息图片占位（from_url/from_file/fromFileSystem 返回实例）。
 
     1.7.322：补 file/base64 字段。旧版只存 url，`Image.fromFileSystem(path)` 与
@@ -2362,13 +2574,13 @@ class _Image:
         return _any_stub_type("Image." + n)
 
 
-class _Plain:
+class _Plain(_BaseMessageComponent):
     """astrbot.api.message_components.Plain：文本组件"""
     def __init__(self, text="", *a, **k):
         self.text = str(text)
 
 
-class _File:
+class _File(_BaseMessageComponent):
     """astrbot.api.message_components.File：文件组件（签到数据导出等插件用）。
 
     官方签名 File(name=..., file=...)；file 可为本地路径或 URL。
@@ -2384,7 +2596,7 @@ class _File:
         return _any_stub_type("File." + n)
 
 
-class _Node:
+class _Node(_BaseMessageComponent):
     """astrbot.api.message_components.Node：合并转发消息节点（pixiv 搜索用）。
 
     官方签名 Node(uin=..., name=..., content=[...])；uin 是字符串（可能是非数字 self_id）。
@@ -2400,7 +2612,7 @@ class _Node:
         return _any_stub_type("Node." + n)
 
 
-class _Nodes:
+class _Nodes(_BaseMessageComponent):
     """astrbot.api.message_components.Nodes：合并转发消息容器（Nodes([Node(...), ...])）。"""
     def __init__(self, nodes=None, *a, **k):
         self.nodes = list(nodes or [])
@@ -2420,12 +2632,12 @@ class _Nodes:
         return _any_stub_type("Nodes." + n)
 
 
-class _At:
+class _At(_BaseMessageComponent):
     """astrbot.api.message_components.At（QQ 官方文本里 @ 用纯文本近似）"""
     def __init__(self, qq="", *a, **k):
         self.qq = qq
 
-class _Button:
+class _Button(_BaseMessageComponent):
     """astrbot.api.message_components.Button（AstrBot 4.x 交互按钮）"""
     class Style:
         PRIMARY = 1
@@ -2448,7 +2660,7 @@ class _Button:
         self.action = action
         self.style = style
 
-class _ActionRow:
+class _ActionRow(_BaseMessageComponent):
     """astrbot.api.message_components.ActionRow：一行按钮 + 不支持平台的回退文案"""
     def __init__(self, buttons=None, action_timeout=None, fallback_text="", *a, **k):
         self.buttons = list(buttons or [])
@@ -2751,23 +2963,6 @@ class _LogManager:
 
 
 # ---- 消息组件：补齐官方 core.message.components 的常用类型（1.7.301） ----
-class _BaseMessageComponent:
-    """轻量消息组件基类：位置参数按官方常见字段落位，其余 kwargs 存属性。"""
-    _POS_FIELDS = ("file", "url", "text", "qq", "name", "uin")
-
-    def __init__(self, *a, **k):
-        for i, key in enumerate(self._POS_FIELDS):
-            if i < len(a):
-                setattr(self, key, a[i])
-        for key, val in k.items():
-            setattr(self, key, val)
-
-    def __getattr__(self, n):
-        if n.startswith("__"):
-            raise AttributeError(n)
-        return _any_stub_type("message_component." + n)
-
-
 def _simple_component(name):
     return type(name, (_BaseMessageComponent,), {})
 
@@ -2784,6 +2979,16 @@ _Unknown = _simple_component("Unknown")
 
 class _MessageChain(list):
     """官方 MessageChain（list 子类 + 链式调用）。插件运行时构造消息链依赖它。"""
+    @property
+    def chain(self):
+        """官方 MessageChain.chain 就是内部的 list。
+
+        1.7.445：缺这个属性时 __getattr__ 会返回一个「假值桩对象」，
+        插件写 `yield event.chain_result(chain.chain)` 就变成 chain_result(空)——
+        JM-Cosmos 发送产物 zip 正是这样静默丢掉的（日志只有「准备发送文件」）。
+        """
+        return list(self)
+
     def message(self, text):
         self.append(_Plain(str(text)))
         return self
@@ -2881,6 +3086,10 @@ def _any_stub_type(name):
         return _any_stub_type(type(self).__name__ + "." + n)
 
     def _call_inst(self, *a, **k):
+        # 1.7.442：诊断——桩对象被调用说明插件用到了垫片没实现的 API，
+        # 调用结果会被静默丢掉（文件发送就是这样消失的）。把名字记下来。
+        if not _MISSING_ATTRS or str(name) not in _MISSING_ATTRS:
+            _note_missing_attr("调用桩 " + str(name))
         # 装饰器形态：@stub(...) 或 @(stub实例) → 原样返回被装饰对象
         if len(a) == 1 and not k and callable(a[0]):
             try:
@@ -4586,6 +4795,7 @@ def _install_stub_modules():
         "astrbot.api.message_components",
         Plain=_Plain, At=_At, Image=_Image, ActionRow=_ActionRow, Button=_Button,
         File=_File, Node=_Node, Nodes=_Nodes,  # 1.7.296
+        BaseMessageComponent=_BaseMessageComponent,  # 1.7.444：isinstance 过滤依赖
     )
     api_mod.message_components = msg_comp
     # --- astrbot.core.star.* 层级（GreedyStr / StarTools 等；未知符号兜底） ---
@@ -6084,7 +6294,9 @@ def ensure_loop_alive():
         return "false"
 
 
-_PLUGIN_CALL_TIMEOUT = 120  # 秒：单个插件协程的最长执行时间（超时取消，避免永久卡死调用线程）
+_PLUGIN_CALL_TIMEOUT = 900  # 秒：单个插件协程的最长执行时间（超时取消，避免永久卡死调用线程）
+# 1.7.438：120s 太短——下载类插件（如 JM-Cosmos 拉 61 张图 + 打包）实测 ~112s 就贴边，
+# 稍大一点的本子会在收尾时被取消，表现为「下载完但什么都没发出来」。放宽到 15 分钟。
 
 
 def _run_coro(coro):
@@ -6143,6 +6355,14 @@ def _attempts_for(handler, ev, arg):
             n = 1
     if n <= 0:
         return [lambda: handler()]
+    # 1.7.436：异步生成器函数的参数不匹配不会在“调用时”暴露（函数体尚未执行），
+    # 旧的「换参数再试」会在函数体抛 TypeError 时用 event=None 重跑一遍，
+    # 把真实错误掩盖成 'NoneType' object has no attribute 'get_sender_id'。
+    # 对异步生成器只按签名给正确的一组参数，让体内异常原样上抛。
+    if inspect.isasyncgenfunction(handler):
+        if n == 1:
+            return [lambda: handler(ev)]
+        return [lambda: handler(ev, arg)]
     if n == 1:
         # 末位补 handler()：命令组头（filter.command_group 装饰的函数通常 0 参）被单独输入时
         # 不应报“处理器签名不兼容”
@@ -6169,6 +6389,60 @@ def _media_part(kind, value):
     else:
         p["path"] = s
     return p
+
+
+_EXPORT_DIRS = None
+
+
+def _export_dirs():
+    """插件产物对外的可读目录候选（按优先级）：App 外部 files/exports → files/downloads。"""
+    global _EXPORT_DIRS
+    if _EXPORT_DIRS is not None:
+        return _EXPORT_DIRS
+    out = []
+    try:
+        # _lite_files_root() = <App files>/astrbot_data → 上一层的上一层即 <外部根>
+        files_dir = os.path.dirname(_lite_files_root())
+        for name in ("exports", "downloads"):
+            d = os.path.join(files_dir, name)
+            try:
+                os.makedirs(d, exist_ok=True)
+                out.append(d)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    _EXPORT_DIRS = out
+    return out
+
+
+def _export_local_file(src, name=""):
+    """把插件产物从 App 私有目录复制到外部可读目录，返回新路径；失败原样返回。
+
+    1.7.449：JM-Cosmos 的 zip/pdf 落在 /data/data/<pkg>/files/...，Kotlin 侧
+    java.io.File 读不到（不是权限问题，是路径不可见），导致文件永远发不出去。"""
+    try:
+        s = str(src or "")
+        if not s or s.startswith(("http://", "https://")):
+            return s
+        if not os.path.isfile(s):
+            return s
+        base = os.path.basename(name or "") or os.path.basename(s)
+        size = os.path.getsize(s)
+        for d in _export_dirs():
+            dst = os.path.join(d, base)
+            try:
+                if os.path.abspath(dst) == os.path.abspath(s):
+                    return s
+                import shutil
+                shutil.copyfile(s, dst)
+                logger.info("[导出] %s → %s（%dKB）" % (s, dst, size // 1024))
+                return dst
+            except Exception as e:
+                logger.warning("[导出] 复制失败 %s: %s" % (d, e))
+        return s
+    except Exception:
+        return src
 
 
 def _component_parts(item, parts, rows):
@@ -6213,9 +6487,20 @@ def _component_parts(item, parts, rows):
                 parts.append(p)
             return
         if isinstance(item, _File):
-            p = _media_part("file", getattr(item, "file", "") or getattr(item, "url", ""))
+            raw = str(getattr(item, "file", "") or getattr(item, "url", "") or "")
+            # 1.7.439：有些插件按位置传 File(路径)，此时 name 才是路径
+            if not raw:
+                _n = str(getattr(item, "name", "") or "")
+                if "/" in _n or "\\" in _n or _n.lower().endswith((".zip", ".pdf", ".txt", ".apk")):
+                    raw = _n
+            p = _media_part("file", raw)
             if p:
                 p["name"] = str(getattr(item, "name", "") or "")
+                # 1.7.449：本地文件在 App 内部私有目录（/data/data/<pkg>/...），
+                # Kotlin 侧 java.io.File 看不到 → 旧版判定“源文件不存在”，产物永远不出现在 exports。
+                # 这里直接把文件复制到外部可读目录（exports / downloads），交给 Kotlin 真实路径。
+                if p.get("path"):
+                    p["path"] = _export_local_file(p["path"], p.get("name") or "")
                 parts.append(p)
             return
         if isinstance(item, _Nodes):
@@ -6247,6 +6532,8 @@ def _component_parts(item, parts, rows):
                     parts.append(p)
                 return
         # 兜底：按字符串处理（保持旧行为）
+        logger.info("[chain] 未识别组件 %s attrs=%s" % (
+            type(item).__name__, list(d.keys())[:8]))
         s = str(item)
         if s and s not in ("None", "<object object>"):
             parts.append({"type": "text", "text": s})
@@ -6297,8 +6584,22 @@ def _chain_parts(chain):
 
 def _split_result(r):
     """分发结果 → (回复文本, 按钮行列表, 富媒体 parts)。支持 _Result / list / 字符串。
-    1.7.322：图片/语音/视频不再拼成「🔗 url」文本，而是进入 parts 由 Kotlin 真实发送。"""
-    items = r if isinstance(r, list) else [r]
+    1.7.322：图片/语音/视频不再拼成「🔗 url」文本，而是进入 parts 由 Kotlin 真实发送。
+    1.7.440：_MessageChain 是 list 子类，旧版 `items = r if isinstance(r, list)` 会把
+    消息链拆成一个个组件 → 每个组件落到 else 分支变成 str(<object at 0x..>) 被过滤，
+    于是 event.send(MessageChain([Plain("进度 x/y")])) 的文本恒为空（进度全丢）。"""
+    if isinstance(r, _MessageChain):
+        items = [r]
+    elif isinstance(r, (list, tuple)) and any(
+        isinstance(x, (_Plain, _Image, _Record, _Video, _File, _At, _AtAll, _Nodes, _ActionRow))
+        for x in r
+    ):
+        # 组件列表：整体当一条消息链处理（不能当多条结果）
+        items = [r]
+    elif isinstance(r, list):
+        items = r
+    else:
+        items = [r]
     texts, rows, parts = [], [], []
     for it in items:
         if isinstance(it, _Result):
@@ -6333,7 +6634,11 @@ def _split_result(r):
         elif isinstance(it, (dict, list)):
             parts.append({"type": "text", "text": json.dumps(it, ensure_ascii=False)})
         else:
-            parts.append({"type": "text", "text": str(it)})
+            _s = str(it)
+            # 1.7.434：垫片内部对象偶尔漏进消息链，不要把 "<... object at 0x...>" 发给用户
+            if _s.startswith("<") and " object at 0x" in _s:
+                continue
+            parts.append({"type": "text", "text": _s})
     parts = _merge_parts(parts)
     for p in parts:
         if p.get("type") == "text" and p.get("text"):
@@ -6359,12 +6664,29 @@ def _merge_sends(reply, ev):
     return combined
 
 
+def _take_pending_parts(ev):
+    """1.7.429：取出 event.send() 兜底暂存的富媒体段落（文件/图片/语音/视频）。"""
+    try:
+        extra = list(getattr(ev, "_pending_parts", None) or [])
+        ev._pending_parts = []
+        if extra:
+            logger.info("[pending] 取回 %d 个富媒体段落: %s" % (
+                len(extra), [p.get("type") for p in extra]))
+        return extra
+    except Exception:
+        return []
+
+
 def dispatch(ids_json, text, session, configs_json="", event_json=""):
     """聊天命令派发入口：与 Web API 共用同一把可重入锁（1.7.256），
     避免「聊天命令」和「网页接口」同时改写插件实例/context.config 的竞态。
     1.7.314：event_json 携带发送者/群/消息 id（插件 get_sender_id/get_group_id 依赖）。"""
     with _WEB_CALL_LOCK:
-        return _dispatch_locked(ids_json, text, session, configs_json, event_json)
+        try:
+            return _dispatch_locked(ids_json, text, session, configs_json, event_json)
+        finally:
+            # 1.7.439：避免后台任务把段落挂到已经结束的旧事件上
+            _CURRENT_EV[0] = None
 
 
 def _dispatch_locked(ids_json, text, session, configs_json="", event_json=""):
@@ -6385,6 +6707,7 @@ def _dispatch_locked(ids_json, text, session, configs_json="", event_json=""):
         except Exception:
             ev_payload = {}
     ev = _Event(text, session=session or "", payload=ev_payload)
+    _CURRENT_EV[0] = ev
     for pid in ids:
         # 预置配置（实例化/刷新用）：coerce 真类型
         if configs_json:
@@ -6444,18 +6767,39 @@ def _dispatch_locked(ids_json, text, session, configs_json="", event_json=""):
             last_tb = ""
             for call in _attempts_for(handler, ev, arg):
                 try:
-                    r = _await_if_needed(call())
+                    _raw = call()
+                    # 1.7.434：异步生成器改为边跑边推进度（否则「开始下载」要等下载完才出现）
+                    r = _run_coro(_drain_stream(_raw, ev)) if inspect.isasyncgen(_raw) else _await_if_needed(_raw)
                     reply, rows, parts = _split_result(r)
                     reply = _merge_sends(reply, ev)  # 1.7.298：并入 event.send() 主动消息
+                    parts = _merge_parts(list(parts or []) + _take_pending_parts(ev))  # 1.7.429
+                    _d = getattr(ev, "__dict__", None) or {}
+                    if int(_d.get("_streamed_count", 0)) > 0:
+                        # 中间文本已实时推送过，这里只保留富媒体，避免同一条消息出现两遍
+                        reply = ""
+                        parts = [p for p in (parts or []) if p.get("type") != "text"]
                     out = {"ok": "true", "reply": reply}
                     if rows:
                         out["buttons"] = rows
                     if parts:
                         out["parts"] = parts
+                    logger.info("[dispatch] %s → 文本 %d 字，parts=%s" % (
+                        pid, len(reply or ""), [p.get("type") for p in (parts or [])]))
+                    # 1.7.439：命中命令的分支原来直接 return，_PLUGIN_LOGS 里的插件日志
+                    # 被整批丢弃（App 日志里看不到 [Py] 行，排查全黑盒）。补齐。
+                    _lg = _drain_logs_json()
+                    if _lg:
+                        out["logs"] = _lg
                     return json.dumps(out)
-                except TypeError:
+                except TypeError as e:
+                    # 1.7.436：换参数重试前把 TypeError 落日志，避免真实错误被下一次尝试掩盖
+                    logger.warning("[插件] %s 处理器 TypeError（将换参数重试）: %s" % (pid, e))
+                    last_err = e
+                    last_tb = traceback.format_exc()
                     continue
                 except Exception as e:
+                    # 1.7.436：完整堆栈进 stderr（logcat 可见），否则只剩一句错误信息无法定位
+                    logger.error("[插件] %s 处理器异常: %s\n%s" % (pid, e, traceback.format_exc()))
                     last_err = e
                     last_tb = traceback.format_exc()
             if last_err is not None:
@@ -6478,6 +6822,7 @@ def _dispatch_locked(ids_json, text, session, configs_json="", event_json=""):
                 try:
                     reply, rows, parts = _split_result(_await_if_needed(call()))
                     reply = _merge_sends(reply, ev)  # 1.7.298：并入 event.send() 主动消息
+                    parts = _merge_parts(list(parts or []) + _take_pending_parts(ev))  # 1.7.429
                     if reply or rows or parts:
                         out = {"ok": "true", "reply": reply}
                         if rows:
@@ -6486,9 +6831,15 @@ def _dispatch_locked(ids_json, text, session, configs_json="", event_json=""):
                             out["parts"] = parts
                         return json.dumps(out)
                     break
-                except TypeError:
+                except TypeError as e:
+                    # 1.7.436：换参数重试前把 TypeError 落日志，避免真实错误被下一次尝试掩盖
+                    logger.warning("[插件] %s 处理器 TypeError（将换参数重试）: %s" % (pid, e))
+                    last_err = e
+                    last_tb = traceback.format_exc()
                     continue
                 except Exception as e:
+                    # 1.7.436：完整堆栈进 stderr（logcat 可见），否则只剩一句错误信息无法定位
+                    logger.error("[插件] %s 处理器异常: %s\n%s" % (pid, e, traceback.format_exc()))
                     last_err = e
                     last_tb = traceback.format_exc()
             if last_err is not None:
@@ -6576,3 +6927,43 @@ def handle_button_interaction(ids_json, payload_json):
 
 _install_stub_modules()
 _install_meta_finder()
+
+
+# ==== 1.7.427：强制 pycryptodome 走 ctypes 后端 ====
+# Chaquopy 里 cffi 包可用，pycryptodome 3.21 会优先选 cffi 后端；它用同一个 FFI 实例
+# 给多个 .so 声明同一批符号（SHA1_init 等），在 Android 上直接抛
+# cffi.FFIError: multiple declarations of function SHA1_init，导致插件 import 失败。
+# 这里在第一个 Crypto 导入之前临时把 cffi 藏起来，让 pycryptodome 退回 ctypes 后端
+# （ctypes 不做全局符号声明，无冲突；已本地验证 AES/SHA256 结果正确）。
+def _astrlite_force_ctypes_for_pycryptodome():
+    try:
+        import sys as _sys
+        # 若 Crypto 已被别处用 cffi 后端初始化过，先卸载，保证按 ctypes 重新初始化
+        for _m in [k for k in list(_sys.modules) if k == "Crypto" or k.startswith("Crypto.")]:
+            _sys.modules.pop(_m, None)
+        _absent = object()
+        _saved = _sys.modules.get("cffi", _absent)
+        _sys.modules["cffi"] = None
+        try:
+            import Crypto.Util._raw_api  # noqa: F401
+        except Exception:
+            pass
+        finally:
+            if _saved is _absent:
+                _sys.modules.pop("cffi", None)
+            else:
+                _sys.modules["cffi"] = _saved
+    except Exception:
+        pass
+
+
+_astrlite_force_ctypes_for_pycryptodome()
+
+# ==== 1.7.428：给 Android 上的 Pillow 补 WebP 解码 ====
+# Chaquopy 的 Pillow Android wheel 不含 _webp，禁漫等站点的 .webp 图片会让 PIL 报
+# UnidentifiedImageError。shims/pil_webp_android.py 用 Android BitmapFactory 解码后转 PNG，
+# 只拦截 WEBP 魔数，其它格式不受影响。
+try:
+    import pil_webp_android  # noqa: F401
+except Exception:
+    pass

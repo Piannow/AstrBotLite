@@ -44,6 +44,13 @@ object PythonRuntime {
         } catch (e: Exception) {
             Logs.err("释放 Python 垫片失败: ${e.message}")
         }
+        // 1.7.426：释放兼容垫片包（curl_cffi / fitz / Cryptodome），
+        // 让依赖原生库的插件能在本环境里跑起来（详见各垫片文件头注释）
+        try {
+            copyAssetTree(ctx, "apy/shims", shimDir)
+        } catch (e: Exception) {
+            Logs.warn("释放兼容垫片包失败: ${e.message}")
+        }
         // 启动解释器（后台线程，避免阻塞主线程）
         Thread {
             lock.withLock {
@@ -69,6 +76,25 @@ object PythonRuntime {
 
     /** 环境是否就绪（UI 展示用） */
     fun isReady(): Boolean = ready.get()
+
+    /** 递归把 assets 目录拷到私有目录（assets 里没有空目录，叶子即文件） */
+    private fun copyAssetTree(ctx: Context, assetPath: String, target: File) {
+        val children = ctx.assets.list(assetPath) ?: return
+        if (children.isEmpty()) {
+            try {
+                ctx.assets.open(assetPath).use { input ->
+                    target.parentFile?.mkdirs()
+                    target.outputStream().use { out -> input.copyTo(out) }
+                }
+            } catch (_: Exception) {
+            }
+            return
+        }
+        target.mkdirs()
+        for (name in children) {
+            copyAssetTree(ctx, "$assetPath/$name", File(target, name))
+        }
+    }
 
     /**
      * 确保 Python 统一环境的 asyncio loop 处于可用状态（1.7.222 补丁 3）。

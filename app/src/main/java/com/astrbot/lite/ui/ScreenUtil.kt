@@ -85,7 +85,7 @@ object ScreenUtil {
             dlg.window?.let { w ->
                 applyWidth(w, ctx)
                 if (fitHeight) applyHeight(w, ctx)
-                followHost(w, ctx, fitHeight)
+                followHost(dlg, w, ctx, fitHeight)
             }
         }
     }
@@ -95,7 +95,7 @@ object ScreenUtil {
         dlg.window?.let { w ->
             applyWidth(w, ctx)
             if (fitHeight) applyHeight(w, ctx)
-            followHost(w, ctx, fitHeight)
+            followHost(dlg, w, ctx, fitHeight)
         }
     }
 
@@ -110,7 +110,8 @@ object ScreenUtil {
             var lastH = host.height
             host.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
                 override fun onPreDraw(): Boolean {
-                    if (!host.isAttachedToWindow) {
+                    // 1.7.423：同 followHost，弹窗关闭后立即摘监听，避免每帧回调越积越多
+                    if (!host.isAttachedToWindow || !dlg.isShowing) {
                         host.viewTreeObserver.removeOnPreDrawListener(this)
                         return true
                     }
@@ -172,14 +173,16 @@ object ScreenUtil {
      * 旋转、分屏），就重新套用弹窗宽度与按需限高——缩小后按钮不丢，拉伸回大窗口
      * 弹窗同步恢复。decorView 销毁时监听随之失效，无需手动解绑。
      */
-    private fun followHost(w: Window, ctx: Context, fitHeight: Boolean) {
+    private fun followHost(dlg: android.app.Dialog, w: Window, ctx: Context, fitHeight: Boolean) {
         val host = (ctx as? Activity)?.window?.decorView ?: return
         var lastW = host.width
         var lastH = host.height
         host.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 val vto = host.viewTreeObserver
-                if (!host.isAttachedToWindow) {
+                // 1.7.423：弹窗关闭后也必须摘掉监听。旧实现只在宿主销毁时摘，
+                // 于是每开一次弹窗就永久多一个「每帧回调」，开几十次后整页明显掉帧。
+                if (!host.isAttachedToWindow || !dlg.isShowing) {
                     vto.removeOnPreDrawListener(this)
                     return true
                 }

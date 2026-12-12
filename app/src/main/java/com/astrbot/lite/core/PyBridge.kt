@@ -18,6 +18,32 @@ object PyBridge {
     @Volatile
     var chainSender: ((String, String) -> Boolean)? = null
 
+    /** 1.7.434：流式文本回调（插件 async generator 的中间进度），(sessionKey, text) -> 是否送达 */
+    @Volatile
+    var textNotifier: ((String, String) -> Boolean)? = null
+
+    @JvmStatic
+    fun notifyText(sessionKey: String, text: String): Boolean = try {
+        val fn = textNotifier
+        if (fn != null) {
+            fn(sessionKey, text)
+        } else {
+            // 1.7.440：textNotifier 只在 BotEngine.start() 里注入，而测试台只 new 了引擎、
+            // 没走 start()（也没有真实 client），于是插件每 10s 发来的进度全被退回，
+            // 攒到命令结束才一次性出现。测试台有 testNotify 时直接投给它。
+            val t = PluginManager.testNotify
+            if (t != null) {
+                t(sessionKey, text)
+                true
+            } else {
+                false
+            }
+        }
+    } catch (t: Throwable) {
+        Logs.warn("[PyBridge] 进度文本推送异常: ${t.javaClass.simpleName} ${t.message}")
+        false
+    }
+
     @JvmStatic
     fun sendChain(sessionKey: String, partsJson: String): Boolean = try {
         chainSender?.invoke(sessionKey, partsJson) ?: false

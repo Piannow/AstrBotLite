@@ -222,6 +222,8 @@ object VideoGenEngine {
     }
 
     private fun download(url: String): ByteArray? {
+        val tag = "AI视频 ${url.substringAfter("://").substringBefore("/")}"
+        val t0 = System.currentTimeMillis()
         return try {
             val req = Request.Builder()
                 .url(url)
@@ -231,18 +233,36 @@ object VideoGenEngine {
             val resp = http.newCall(req).execute()
             if (!resp.isSuccessful) {
                 Logs.warn("[AI生视频] 下载视频失败 HTTP ${resp.code}")
+                DownloadLog.fail(tag, "HTTP ${resp.code}")
                 resp.close()
                 return null
             }
-            val bytes = resp.body?.bytes()
-            if (bytes == null || bytes.isEmpty()) {
+            // 1.7.433：流式读 + 进度日志（视频文件大，界面只有「生成中」，看不到下载进度）
+            val body = resp.body
+            val total = body?.contentLength() ?: -1L
+            val out = java.io.ByteArrayOutputStream()
+            body?.byteStream()?.use { input ->
+                val buf = ByteArray(64 * 1024)
+                var n: Int
+                var done = 0L
+                while (input.read(buf).also { n = it } > 0) {
+                    out.write(buf, 0, n)
+                    done += n
+                    DownloadLog.progress(tag, done, total)
+                }
+            }
+            val bytes = out.toByteArray()
+            if (bytes.isEmpty()) {
                 Logs.warn("[AI生视频] 下载到的视频为空")
+                DownloadLog.fail(tag, "内容为空")
                 return null
             }
+            DownloadLog.finish(tag, bytes.size.toLong(), System.currentTimeMillis() - t0)
             Logs.info("[AI生视频] 视频已下载：${bytes.size / 1024}KB")
             bytes
         } catch (e: Exception) {
             Logs.warn("[AI生视频] 下载视频异常: ${e.message}")
+            DownloadLog.fail(tag, e.message?.take(60) ?: "异常")
             null
         }
     }

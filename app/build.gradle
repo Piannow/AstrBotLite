@@ -12,8 +12,8 @@ android {
         applicationId "com.astrbot.lite"
         minSdk 24
         targetSdk 34
-        versionCode 595
-        versionName "1.7.421"
+        versionCode 623
+        versionName "1.7.449"
         ndk {
             // arm64-v8a（现代手机/盒子）；armeabi-v7a（32 位机顶盒，IP502H 类）；x86_64（模拟器）
             abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
@@ -46,6 +46,10 @@ android {
                 // 触发 Chaquopy 越界校验 → 删 entry point 后打 3.3.3 独占 pin，保证选中
                 install('charset-normalizer==3.3.3')
                 install('aiohttp==3.9.1')
+                // 1.7.428：Chaquopy 的 Pillow Android 构建（9.2.0 与 11.0.0 均已核对 .so 列表）
+                // 都不含 _webp 扩展，漫画站的 .webp 图片会报 PIL.UnidentifiedImageError。
+                // 解决方式改为 assets/apy/shims/pil_webp_android.py：用 Android 自带
+                // BitmapFactory 解码 WebP 再转 PNG 交给 Pillow，因此版本维持 9.2.0。
                 install('pillow==9.2.0')
                 install('pyyaml==6.0.1')
                 // tzdata：Android/Windows 均无系统时区库，插件 zoneinfo（节假日/定时）必需（1.7.88 实测）
@@ -112,6 +116,16 @@ android {
                 install('regex')                  // 正则增强（旧版用 re 代理，个别语法不兼容）
                 install('brotli')                 // 5 个插件：HTTP br 解压（aiohttp/httpx 可用）
                 install('pycryptodome')           // 5 个插件：from Crypto import ...
+                // ===== 1.7.426：JM-Cosmos 等 jmcomic 系插件 =====
+                // jmcomic 硬依赖 curl-cffi（自带原生 curl，无 Android wheel）→ 由
+                // assets/apy/shims/curl_cffi 垫片转接到内置 requests/httpx。
+                // 本地 wheel 已去掉 Requires-Dist（否则 pip 会去拉原生 curl-cffi 直接失败）。
+                install('jmcomic==2.7.15.post1')
+                // 加密 ZIP：pyzipper 纯 Python，Cryptodome.* 由 assets/apy/shims/Cryptodome 映射到 Crypto
+                install('pyzipper==0.4.0.post1')
+                // PDF：pymupdf 无 Android wheel → assets/apy/shims/fitz 用 Pillow 出图页、
+                // pypdf 合并与 AES-256 加密（加密依赖已内置的 cryptography）
+                install('pypdf==7.3.1.post1')
                 // soundfile 的 Android wheel 缺 libsndfile，导入即 OSError；改用垫片降级
             }
         }

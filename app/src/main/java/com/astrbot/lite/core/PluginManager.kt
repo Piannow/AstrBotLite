@@ -662,6 +662,8 @@ object PluginManager {
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        // 1.7.425：插件图标/参照图等资源来自 github，走内置可达 IP
+        .dns(DnsOverride)
         .build()
 
     fun init(context: Context) {
@@ -1293,6 +1295,8 @@ object PluginManager {
             val taskId = InstallProgress.currentId()
             val lastTick = java.util.concurrent.atomic.AtomicLong(0L)
             val onProg: (Long, Long) -> Unit = { done, total ->
+                // 1.7.433：安装包下载进度同时写运行日志（界面进度条之外可回看/排障）
+                DownloadLog.progress("插件包 ${entry.shownName}", done, total)
                 // 节流：~120ms 一次（跨线程用原子量，避免 4 线程互相覆盖导致时序错乱）
                 val now = System.currentTimeMillis()
                 val prev = lastTick.get()
@@ -1311,6 +1315,7 @@ object PluginManager {
             val candidates = mutableListOf<String>()
             candidates.add(zipUrl)
             PluginConverter.githubRepoZip(entry.repo)?.let { candidates.add(it) }
+            DownloadLog.start("插件包 ${entry.shownName}")
             var bytes = PluginConverter.downloadPackage(
                 candidates,
                 onProgress = onProg,

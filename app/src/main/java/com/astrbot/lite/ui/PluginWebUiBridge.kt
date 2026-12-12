@@ -752,12 +752,8 @@ object PluginWebUiBridge {
         val staticStyle = if (preAdapted) {
             ""
         } else {
-            "*:focus{outline:none!important;-webkit-tap-highlight-color:transparent;}" +
-                "button:focus,a:focus,[tabindex]:focus{outline:none!important;}" +
-                // 手机窄屏：即使插件 CSS 写死了固定像素宽度，也强制图片/表格不撑破视口
-                "@media (max-width:600px){html,body{max-width:100%!important;overflow-x:hidden!important;}" +
-                "img,video{max-width:100%!important;height:auto!important;}" +
-                "table{max-width:100%!important;display:block;overflow-x:auto!important;}}"
+            // 与转换期烘焙共用同一份样式（1.7.422），避免两处规则漂移
+            com.astrbot.lite.core.WebConverter.ADAPT_CSS
         }
         val style = "<style>" + staticStyle +
             // TV/DPad 焦点样式（1.7.111 焦点方案）：仅遥控器导航时由 JS 加 __dpad_focus 类——

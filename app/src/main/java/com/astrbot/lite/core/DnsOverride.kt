@@ -31,6 +31,12 @@ object DnsOverride : Dns {
         "gist.github.com" to ip("140.82.112.3", "140.82.113.3", "140.82.114.3", "20.205.243.166"),
         "alive.github.com" to ip("140.82.114.25", "140.82.112.25", "140.82.113.25"),
         "education.github.com" to ip("140.82.114.22", "140.82.112.22", "140.82.113.22"),
+        // 归档/压缩包下载实际落在这个域名上（github.com/owner/repo/archive/... 会 302 过来），
+        // 不覆盖它的话插件安装下载走系统 DNS，容易被污染到很慢的地址
+        "codeload.github.com" to ip(
+            "172.182.252.132",
+            "140.82.112.9", "140.82.113.9", "140.82.114.9",
+        ),
         // githubusercontent 一组（fastly，185.199.108-111.133 任一可达）
         "raw.githubusercontent.com" to ip("185.199.108.133", "185.199.109.133", "185.199.110.133", "185.199.111.133"),
         "user-images.githubusercontent.com" to ip(
