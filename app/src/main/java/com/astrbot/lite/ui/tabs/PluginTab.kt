@@ -2,6 +2,9 @@ package com.astrbot.lite.ui.tabs
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -519,6 +522,7 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         if (p.id == "netdisk") {
             actions.add("登录网盘" to { showNetdiskLogin() })
             actions.add("添加网盘平台" to { showAddNetdiskDialog() })
+            actions.add("查看cookie" to { showNetdiskCookiesDialog() })
         }
         if (p.id != "help") {
             actions.add("卸载" to { confirmUninstall(p) })
@@ -1685,6 +1689,75 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         act.startActivity(Intent(act, NetdiskLoginActivity::class.java))
     }
 
+    /** 1.7.483：查看各网盘当前 cookie（完整显示，逐条一键复制） */
+    private fun showNetdiskCookiesDialog() {
+        val root = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val scroll = ScrollView(context)
+        scroll.addView(root)
+
+        var any = false
+        for (plat in netdiskPlatforms) {
+            val logged = Netdisk.hasLoginTicket(plat.id)
+            val cookie = Netdisk.cookieOf(plat.id)
+            if (!logged && cookie.isBlank()) continue
+            any = true
+
+            val stateText = if (logged) "（已登录）" else "（未登录）"
+            val title = TextView(context).apply {
+                text = plat.name + stateText + ":"
+                textSize = 13f
+                setTextColor(color(R.color.textMain))
+            }
+            root.addView(title)
+
+            val value = TextView(context).apply {
+                text = if (cookie.isNotBlank()) cookie else "（无 cookie）"
+                textSize = 11f
+                setTextColor(color(R.color.textSub))
+                setTextIsSelectable(true)
+            }
+            root.addView(value)
+
+            if (cookie.isNotBlank()) {
+                root.addView(Button(context).apply {
+                    text = "复制 ${plat.name} cookie"
+                    isAllCaps = false
+                    setOnClickListener {
+                        val cm = act.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("${plat.name} cookie", cookie))
+                        Toast.makeText(context, "已复制 ${plat.name} cookie", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+        }
+        if (!any) {
+            root.addView(TextView(context).apply {
+                text = "未登录任何网盘，暂无 cookie"
+                textSize = 12f
+                setTextColor(color(R.color.textSub))
+            })
+        }
+
+        val dlg = AlertDialog.Builder(context)
+            .setTitle("网盘 Cookie")
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_NEGATIVE)?.apply {
+                isFocusable = true
+                isFocusableInTouchMode = true
+                stateListAnimator = null
+                DpadFocus.highlight(this)
+            }
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, context, fitHeight = true)
+        }
+        dlg.show()
+    }
+
     private fun showAddNetdiskDialog() {
         val et = EditText(context).apply {
             hint = "平台 ID（小写英文）"
@@ -1966,32 +2039,6 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                             setTextColor(Color.parseColor(if (logged) "#2E7D32" else "#C62828"))
                         },
                     )
-                }
-                // 1.7.481：左侧显示各网盘当前 cookie（已登录的才显示，长文本单行截断）
-                val cookieBox = LinearLayout(context).apply { orientation = VERTICAL }
-                col.addView(cookieBox)
-                var shown = 0
-                for (plat in netdiskPlatforms) {
-                    if (!Netdisk.hasLoginTicket(plat.id)) continue
-                    val cookie = Netdisk.cookieOf(plat.id)
-                    if (cookie.isBlank()) continue
-                    shown++
-                    cookieBox.addView(
-                        TextView(context).apply {
-                            text = "${plat.name}: $cookie"
-                            textSize = 9f
-                            maxLines = 1
-                            ellipsize = android.text.TextUtils.TruncateAt.END
-                            setTextColor(color(R.color.textSub))
-                        },
-                    )
-                }
-                if (shown == 0) {
-                    cookieBox.addView(TextView(context).apply {
-                        text = "未登录任何网盘"
-                        textSize = 9f
-                        setTextColor(color(R.color.textSub))
-                    })
                 }
             }
             row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
