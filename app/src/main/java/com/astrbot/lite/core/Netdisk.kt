@@ -1377,7 +1377,6 @@ object Netdisk {
                     return r
                 }
                 last = r
-                if (attempt == 1) break
                 val msg = r.error.orEmpty()
                 val tokenErr = isShareTokenError(msg)
                 // 1.7.94：412（需要登录才能下载）纳入鉴权失败——刷新 stoken 后重试并**切域名**
@@ -1386,7 +1385,14 @@ object Netdisk {
                 val authErr = msg.contains("HTTP 400") ||
                     msg.contains("HTTP 401") ||
                     msg.contains("HTTP 403") ||
-                    msg.contains("HTTP 412")
+                    msg.contains("HTTP 412") ||
+                    msg.contains("31001")
+                // 1.7.485：DNS 解析失败/网络错误也纳入换域名重试
+                // （主域名间歇性无法解析，备用域 drive-pc.quark.cn 通常可用）
+                val netErr = msg.contains("Unable to resolve host") ||
+                    msg.contains("failed to connect") ||
+                    msg.contains("timeout") ||
+                    msg.contains("连接超时")
                 when {
                     tokenErr -> {
                         Logs.info("夸克/UC 文件 token 过期（41020），重列目录取新 token 后重试")
@@ -1402,10 +1408,19 @@ object Netdisk {
                     }
                     authErr -> {
                         Logs.info("夸克/UC 直链鉴权/登录态失败（${msg.take(40)}），刷新 stoken 并切域名后重试")
-                        refreshToken(s)
+                        val t = refreshToken(s)
+                        if (t.isNullOrBlank()) {
+                            Logs.warn("夸克/UC stoken 刷新失败（分享可能已失效或需验证），跳过同域名重试")
+                            continue
+                        }
+                    }
+                    netErr -> {
+                        Logs.info("夸克/UC 直链网络失败（${msg.take(40)}），换域名重试")
                     }
                     else -> return r
                 }
+                // 同一域名最多试 2 次（网络/DNS 失败不重试，立即换下一个域名）
+                if (attempt == 1 || netErr) break
             }
         }
         // 终局：412 给登录指引（LinkSwift 语义：需要登录才能下载）
