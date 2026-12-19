@@ -12,11 +12,12 @@ android {
         applicationId "com.astrbot.lite"
         minSdk 24
         targetSdk 34
-        versionCode 657
-        versionName "1.7.483"
+        versionCode 658
+        versionName "1.7.484"
         ndk {
-            // arm64-v8a（现代手机/盒子）；armeabi-v7a（32 位机顶盒，IP502H 类）；x86_64（模拟器）
-            abiFilters 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+            // 1.7.484 精简：目标盒子为 32 位（IP502H 类），只保留 armeabi-v7a。
+            // 砍掉 arm64-v8a / x86_64 两套 Python 运行时与原生依赖，体积大幅下降且功能不减。
+            abiFilters 'armeabi-v7a'
         }
     }
 
