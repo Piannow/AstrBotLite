@@ -369,6 +369,12 @@ class QqBotClient(
         sendRaw(ev.kind, ev.openid, body.toString(), "回复")
     }
 
+    /** 该 msg_id 还能发几次被动回复（平台限制同一条消息最多回复 5 次） */
+    fun canReply(msgId: String): Boolean = (replySeq[msgId] ?: 0) < 5
+
+    /** 该 msg_id 已经用掉几次被动回复（给进度推送留额度用） */
+    fun replyCount(msgId: String): Int = replySeq[msgId] ?: 0
+
     /** 取该 msg_id 的下一个回复序号（第一次为 1） */
     private fun nextSeq(msgId: String): Int {
         if (replySeq.size > 500) replySeq.clear()
@@ -451,8 +457,16 @@ class QqBotClient(
 
     /** 主动发送消息（机器人主动找对方聊天，无事件来源、不带 msg_id） */
     fun sendText(kind: String, openid: String, content: String) {
-        sendRaw(kind, openid, JSONObject().put("content", content).put("msg_type", 0).toString(), "主动发送")
+        sendTextEx(kind, openid, content)
     }
+
+    /** 主动发送并返回是否成功（sendText 不返回结果，调用方无法判断插件推送到底送达没有） */
+    fun sendTextEx(kind: String, openid: String, content: String): Boolean = sendRaw(
+        kind,
+        openid,
+        JSONObject().put("content", content).put("msg_type", 0).toString(),
+        "主动发送",
+    ) != null
 
     /** 发送语音消息：上传 mp3 素材（srv_send_msg=true 直接发送），失败时日志记录 */
     fun sendVoice(kind: String, openid: String, audio: ByteArray) {
@@ -540,7 +554,7 @@ class QqBotClient(
      * - 首选被拒（常见于 GIF 动图不被接受）：自动降级为“首帧 PNG”再重试一次。
      * 返回是否成功。
      */
-    fun sendImage(kind: String, openid: String, bytes: ByteArray, ext: String = "png"): Boolean {
+    fun sendImage(kind: String, openid: String, bytes: ByteArray, ext: String = "png", replyMsgId: String = ""): Boolean {
         var tmp: java.io.File? = null
         var delReason = "图片发送失败"
         try {
@@ -564,7 +578,7 @@ class QqBotClient(
             }
             // 生成/取到的图片先落到临时文件，发完立刻删除（本机不留存；存与删都进日志）
             tmp = TempMedia.save(first, if (isClean) ext else "png")
-            if (postImageFile(kind, openid, first)) {
+            if (postImageFile(kind, openid, first, replyMsgId)) {
                 delReason = "图片已发送"
                 Logs.info("[发图] 图片发送成功（$kind，${first.size / 1024}KB，${if (isClean) ext else "重编码 PNG"}）")
                 listener.onStatus("图片 发送成功")
@@ -575,7 +589,7 @@ class QqBotClient(
                 val png = reencodeToPng(bytes)
                 if (png != null && !png.contentEquals(first)) {
                     Logs.info("[发图] 原格式（$ext）被拒，降级为首帧 PNG 重试")
-                    if (postImageFile(kind, openid, png)) {
+                    if (postImageFile(kind, openid, png, replyMsgId)) {
                         delReason = "图片已发送"
                         listener.onStatus("图片 发送成功")
                         return true
@@ -587,7 +601,7 @@ class QqBotClient(
                 val jpg = reencodeToJpeg(first, 90)
                 if (jpg != null) {
                     Logs.info("[发图] PNG（${first.size / 1024}KB）重试仍失败，转 JPEG（${jpg.size / 1024}KB）再试")
-                    if (postImageFile(kind, openid, jpg)) {
+                    if (postImageFile(kind, openid, jpg, replyMsgId)) {
                         delReason = "图片已发送"
                         Logs.info("[发图] 图片发送成功（JPEG 兜底，$kind，${jpg.size / 1024}KB）")
                         listener.onStatus("图片 发送成功")
@@ -608,13 +622,18 @@ class QqBotClient(
 
     /** 上传富媒体（QQ 官方富媒体接口）：file_type 1=图片 2=视频 3=语音；srv_send_msg=true 上传完直接作为消息发出。返回是否成功。
      *  v1.7.46：对 5xx/「系统繁忙」做指数退避重试（最多 3 次：立即、+2s、+4s）——群发图实测会间歇性 500。 */
-    private fun postMediaFile(kind: String, openid: String, fileType: Int, data: ByteArray, tag: String): Boolean {
+    private fun postMediaFile(kind: String, openid: String, fileType: Int, data: ByteArray, tag: String, replyMsgId: String = ""): Boolean {
         val token = getToken()
         val path = if (kind == "group") "/v2/groups/$openid/files" else "/v2/users/$openid/files"
         val body = JSONObject()
             .put("file_type", fileType)
             .put("file_data", android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP))
             .put("srv_send_msg", true)
+        // 带 msg_id 即为「被动回复」：群聊不需要主动消息权限，且不占每月主动额度
+        if (replyMsgId.isNotBlank()) {
+            body.put("msg_id", replyMsgId)
+            body.put("msg_seq", nextSeq(replyMsgId))
+        }
         var attempt = 0
         while (true) {
             attempt++
@@ -650,7 +669,8 @@ class QqBotClient(
     }
 
     /** 真正上传图片：base64 后 POST 到富媒体接口（file_type=1 直接作为图片消息发出）。返回是否成功 */
-    private fun postImageFile(kind: String, openid: String, data: ByteArray): Boolean = postMediaFile(kind, openid, 1, data, "[发图]")
+    private fun postImageFile(kind: String, openid: String, data: ByteArray, replyMsgId: String = ""): Boolean =
+        postMediaFile(kind, openid, 1, data, "[发图]", replyMsgId)
 
     /** 用魔数（magic bytes）嗅探图片真实格式，比直链的后缀/文件名更可靠 */
     private enum class ImgKind { GIF, PNG, JPEG, WEBP, BMP, UNKNOWN, NOT_IMAGE }
@@ -758,7 +778,7 @@ class QqBotClient(
     }
 
     /** 1.7.456：直接按磁盘文件发送（分片上传，不会把整包读进内存） */
-    fun sendFile(kind: String, openid: String, name: String, file: java.io.File): Boolean {
+    fun sendFile(kind: String, openid: String, name: String, file: java.io.File, replyMsgId: String = ""): Boolean {
         if (!file.isFile || file.length() <= 0L) {
             Logs.warn("[发文件] 文件不存在或为空：${file.absolutePath}")
             return false
@@ -771,6 +791,11 @@ class QqBotClient(
             val body = JSONObject()
                 .put("msg_type", 7)
                 .put("media", JSONObject().put("file_info", fileInfo))
+            // 带 msg_id 走被动回复：群文件消息不再需要主动消息权限
+            if (replyMsgId.isNotBlank()) {
+                body.put("msg_id", replyMsgId)
+                body.put("msg_seq", nextSeq(replyMsgId))
+            }
             val mid = sendRaw(kind, openid, body.toString(), "发文件")
             if (mid != null) {
                 Logs.info("[发文件] 文件发送成功：$name")
@@ -812,7 +837,12 @@ class QqBotClient(
                 .put("md5_10m", md5Head)
             val (pc, pt) = postJson(base + "/upload_prepare", prep.toString())
             if (pc !in 200..299) {
-                Logs.warn("[发文件] 预上传失败 HTTP $pc：${pt.take(200)}")
+                // 40093005：群文件上传只允许群主/管理员，普通成员机器人发不了文件（与主动消息权限无关）
+                if (pt.contains("40093005") || pt.contains("仅允许群主和管理员上传文件")) {
+                    Logs.warn("[发文件] 权限不足（40093005）：群文件上传要求机器人是群主/管理员，无法发送 $name")
+                } else {
+                    Logs.warn("[发文件] 预上传失败 HTTP $pc：${pt.take(200)}")
+                }
                 return null
             }
             val pj = try {
@@ -946,12 +976,12 @@ class QqBotClient(
         java.security.MessageDigest.getInstance("MD5").digest(b).joinToString("") { String.format("%02x", it) }
 
     /** 发图（拉图+发图一体）：先从 url 下载图片（拉图），成功再以“图片消息”发出（发图）。返回是否成功 */
-    fun sendImageFromUrl(kind: String, openid: String, url: String): Boolean {
+    fun sendImageFromUrl(kind: String, openid: String, url: String, replyMsgId: String = ""): Boolean {
         val bytes = fetchImageBytes(url) ?: return false
         val raw = url.substring(url.lastIndexOf('/') + 1)
         val q = raw.indexOf('?')
         val ext = if (q >= 0) raw.substring(0, q) else raw
-        return sendImage(kind, openid, bytes, ext)
+        return sendImage(kind, openid, bytes, ext, replyMsgId)
     }
 
     /**

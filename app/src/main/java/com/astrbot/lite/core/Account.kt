@@ -28,6 +28,8 @@ data class Account(
     var chatEntryId: String = "",
     /** 该账号选用的具体模型；空=用供应商默认模型 */
     var chatModel: String = "",
+    /** 启用状态：true=关闭应用前是启动的，下次打开要自动启动；false=用户主动停过，保持停止 */
+    var enabled: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -39,6 +41,7 @@ data class Account(
         .put("createdAt", createdAt)
         .put("chatEntryId", chatEntryId)
         .put("chatModel", chatModel)
+        .put("enabled", enabled)
 
     companion object {
         fun fromJson(o: JSONObject): Account = Account(
@@ -51,6 +54,7 @@ data class Account(
             createdAt = o.optLong("createdAt", System.currentTimeMillis()),
             chatEntryId = o.optString("chatEntryId", ""),
             chatModel = o.optString("chatModel", ""),
+            enabled = o.optBoolean("enabled", false),
         )
     }
 }
@@ -75,9 +79,19 @@ object AccountManager {
         return try {
             val o = JSONObject(f.readText())
             val arr = o.optJSONArray("list") ?: JSONArray()
-            (0 until arr.length()).mapNotNull { i ->
+            val list = (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.let { Account.fromJson(it) }
             }
+            // 迁移：旧版没有 enabled 字段。按旧行为回填——只有当前激活账号是「启动中」，
+            // 其余账号保持停止，避免升级后一次性把所有账号都连上
+            val active = o.optString("active", "").ifBlank { list.firstOrNull()?.id.orEmpty() }
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.has("enabled")) continue
+                val id = obj.optString("id", "")
+                list.firstOrNull { it.id == id }?.enabled = (id == active)
+            }
+            list
         } catch (_: Exception) {
             emptyList()
         }
@@ -124,6 +138,8 @@ object AccountManager {
         val a = Account("acc_" + System.currentTimeMillis(), name, appId, secret, apiBase, env)
         val list = loadAll().toMutableList()
         val wasEmpty = list.isEmpty()
+        // 第一个账号沿用旧行为：直接进入启动状态；后续新增默认停用
+        a.enabled = wasEmpty
         list.add(a)
         val active = if (wasEmpty) {
             activeAccountId = a.id
@@ -172,6 +188,20 @@ object AccountManager {
         Logs.info("[账号] ${target.name} 模型 → ${entryId.ifBlank { "跟随默认" }} / ${model.ifBlank { "默认模型" }}")
         return true
     }
+
+    /** 记录账号的启用状态（用户点启动/停止时调用）。杀掉应用后再打开，
+     *  启动过的账号要自动恢复运行，停过的保持停止。 */
+    fun setEnabled(id: String, enabled: Boolean) {
+        val list = loadAll().toMutableList()
+        val target = list.firstOrNull { it.id == id } ?: return
+        if (target.enabled == enabled) return
+        target.enabled = enabled
+        persistList(list, activeAccountId)
+        Logs.info("[账号] ${target.name} ${if (enabled) "已启用（下次打开自动启动）" else "已停用（下次打开不再自动启动）"}")
+    }
+
+    /** 是否有启用中的账号（决定应用启动时是否拉起机器人服务） */
+    fun anyEnabled(): Boolean = loadAll().any { it.enabled }
 
     /** 供应商被删除：所有引用它的账号恢复“跟随默认” */
     fun clearChatRefs(entryId: String) {

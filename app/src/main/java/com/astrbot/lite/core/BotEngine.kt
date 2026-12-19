@@ -262,7 +262,10 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                 false
             } else {
                 emitChat(ChatEntry("bot", "🎬（视频链接）", System.currentTimeMillis(), sessionKey))
-                client?.sendText(kind, openid, "🎬 视频生成好了，点击下方链接下载：\n$url") != null
+                // 旧写法 `sendText(...) != null` 恒为 true（sendText 返回 Unit），失败也当成功；
+                // 改走 pushText：5 分钟内优先被动回复，不受群聊主动消息权限限制
+                pushText(sessionKey, kind, openid, "🎬 视频生成好了，点击下方链接下载：\n$url")
+                true
             }
         }
         PluginManager.videoFailNotify = { sessionKey, text ->
@@ -295,13 +298,59 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                     if (c == null) {
                         false
                     } else {
-                        c.sendText(kind, openid, text)
-                        true
+                        // 进度推送节流：同一会话 12 秒内只发一条，且同一个 msg_id 最多用 4 次被动回复，
+                        // 留最后一次给最终结果（平台上限 5 次/条消息）。旧版每 10 秒刷一条，
+                        // 额度耗尽后全部退化成主动消息 → 40034105 刷屏，还挤掉了最终成果
+                        val now = System.currentTimeMillis()
+                        val mid = recentMsgId(sessionKey)
+                        val tooSoon = now - (pushProgressAt[sessionKey] ?: 0L) < 12_000L
+                        val budgetUsed = mid.isNotBlank() && c.replyCount(mid) >= 4
+                        if (tooSoon || budgetUsed) {
+                            true // 视为已处理，避免插件把进度并入最终回复重复发
+                        } else {
+                            pushProgressAt[sessionKey] = now
+                            pushText(sessionKey, kind, openid, text)
+                            true
+                        }
                     }
                 }
                 else -> false
             }
         }
+    }
+
+    /** 已知「主动消息」不可用的会话（40034105）：记住后不再反复尝试，避免一个下载任务刷十几条失败 */
+    private val noProactive = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** 上次发送插件进度推送的时间（按会话节流） */
+    private val pushProgressAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** 该会话最近一条消息的 msg_id（5 分钟被动回复窗口内），没有则返回空 */
+    private fun recentMsgId(sessionKey: String): String {
+        val pair = lastEvent[sessionKey] ?: return ""
+        if (System.currentTimeMillis() - pair.second > 5 * 60_000L) return ""
+        return pair.first.msgId
+    }
+
+    /** 插件推送文本：优先用该会话最近一条消息做「被动回复」。
+     *  平台规则：5 分钟内的被动回复不需要主动消息权限；群聊主动消息则要求群主在
+     *  机器人资料卡里打开「机器人主动在群聊内发言」（否则 40034105）。 */
+    private fun pushText(sessionKey: String, kind: String, openid: String, text: String) {
+        val pair = lastEvent[sessionKey]
+        if (pair != null && pair.first.msgId.isNotBlank() &&
+            System.currentTimeMillis() - pair.second <= 5 * 60_000L &&
+            // 平台限制：同一个 msg_id 最多被动回复 5 次，超出后只能走主动消息
+            client?.canReply(pair.first.msgId) == true
+        ) {
+            client?.sendReply(pair.first, text)
+            return
+        }
+        if (noProactive.contains(sessionKey)) {
+            Logs.warn("[发送] 该会话主动消息不可用且已过被动回复窗口，丢弃：${text.take(40)}")
+            return
+        }
+        val ok = client?.sendTextEx(kind, openid, text) ?: false
+        if (!ok) noProactive.add(sessionKey)
     }
 
     /** Python 插件主动发送：解析 parts 并逐项发送（支持文本/图片/语音/视频，文件降级为链接） */
@@ -320,20 +369,22 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         }
         if (parts.isEmpty()) return false
         var sent = false
+        // 富媒体也尽量走被动回复：不带 msg_id 的群图片/文件同样会被 40034105 拦
+        val rid = recentMsgId(sessionKey)
         for (p in parts) {
             try {
                 when (p.type) {
                     "text" -> if (p.text.isNotBlank()) {
                         emitChat(ChatEntry("bot", p.text, System.currentTimeMillis(), sessionKey))
-                        client?.sendText(kind, openid, p.text)
+                        pushText(sessionKey, kind, openid, p.text)
                         sent = true
                     }
                     "image" -> {
                         val bytes = partBytes(p)
                         val ok = if (bytes != null) {
-                            client?.sendImage(kind, openid, bytes) == true
+                            client?.sendImage(kind, openid, bytes, "png", rid) == true
                         } else if (p.url.isNotBlank()) {
-                            client?.sendImageFromUrl(kind, openid, p.url) == true
+                            client?.sendImageFromUrl(kind, openid, p.url, rid) == true
                         } else {
                             false
                         }
@@ -365,7 +416,7 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                         // 1.7.454：真实环境按文件上传（富媒体 file_type=4 + msg_type=7）发真包；
                         // 旧版只发一条「📎 名称 + 内部路径」文本，用户收不到文件。
                         // 1.7.455：本地文件走流式上传，61MB 的 ZIP 不再整包读入内存（曾 OOM）。
-                        val ok = sendFilePart(kind, openid, name, p)
+                        val ok = sendFilePart(kind, openid, name, p, rid)
                         if (ok) {
                             emitChat(ChatEntry("bot", "📎（文件）$name", System.currentTimeMillis(), sessionKey))
                             sent = true
@@ -386,11 +437,11 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
      * 1.7.455：发文件段。本地已有文件走流式上传（不整包读入内存），
      * 仅当只有 URL 时才下载到临时文件后再流式上传。
      */
-    private fun sendFilePart(kind: String, openid: String, name: String, p: PythonRuntime.PyPart): Boolean {
+    private fun sendFilePart(kind: String, openid: String, name: String, p: PythonRuntime.PyPart, replyMsgId: String = ""): Boolean {
         val c = client ?: return false
         val local = java.io.File(p.path)
         if (p.b64.isBlank() && local.isFile && local.length() > 0L) {
-            return c.sendFile(kind, openid, name, local)
+            return c.sendFile(kind, openid, name, local, replyMsgId)
         }
         if (p.b64.isNotBlank()) {
             val bytes = fileBytes(p)
@@ -604,6 +655,8 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
                     Logs.warn("心跳不健康已 ${dur / 60000} 分钟，正在重启机器人引擎…")
                     lastSoftRestart = now
                     unhealthySince = now // 给新引擎一个干净的计时窗口
+                    // 1.7.482：随重启顺便重新检测插件，按“被动”逻辑重建 QQ 菜单
+                    syncPassiveMenuOnRestart()
                     try {
                         restart()
                     } catch (e: Exception) {
@@ -615,6 +668,21 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
             isDaemon = true
             name = "bot-watchdog"
             start()
+        }
+    }
+
+    /**
+     * 1.7.482：看门狗软重启时顺便检测插件并重建 QQ 菜单。
+     * QQPanelSync.desiredItems() 内部会重新扫描 PluginManager.installed()，按 trigger=="passive"
+     * 过滤生成面板项；items 无变化时 requestSync 零 API，故每次重启调用无副作用。
+     */
+    private fun syncPassiveMenuOnRestart() {
+        try {
+            QQPanelSync.init(ctx)
+            QQPanelSync.requestSync()
+            Logs.info("[面板] 随看门狗重启检测插件并同步被动菜单")
+        } catch (e: Exception) {
+            Logs.warn("[面板] 随重启同步菜单失败（不影响重启）: ${e.message}")
         }
     }
 

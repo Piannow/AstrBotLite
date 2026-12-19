@@ -1319,17 +1319,32 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
         if (screen == 0) {
             if (position < 0 || position >= litePage.size) return
             val p = litePage[position]
-            val isInstalled = PluginManager.installed(p.id) != null
+            val installed = PluginManager.installed(p.id)
+            // 1.7.481：市场版本高于已安装版本时显示"更新"，否则已装显示"重新安装"
+            val isUpdate = installed != null && PluginManager.isNewerVersion(p.version, installed.version)
+            val label = when {
+                isUpdate -> "更新"
+                installed != null -> "重新安装"
+                else -> "安装"
+            }
             val actions = mutableListOf<Pair<String, () -> Unit>>()
-            actions.add((if (isInstalled) "重新安装" else "安装") to { installLite(p) })
+            actions.add(label to { installLite(p) })
             if (p.doc.isNotBlank()) actions.add("文档" to { showPluginDoc(p) })
             showActionsDialog("${p.name} v${p.version}", actions)
             return
         }
         if (position < 0 || position >= abPage.size) return
         val e = abPage[position]
+        // 1.7.481：AstrBot 市场同样对比版本，市场更新时显示"更新"
+        val installedAstr = PluginManager.installed(e.name)
+        val astrUpdate = installedAstr != null && PluginManager.isNewerVersion(e.version, installedAstr.version)
+        val astrLabel = when {
+            astrUpdate -> "更新"
+            installedAstr != null -> "重新安装"
+            else -> "安装到 Python 环境"
+        }
         val actions = mutableListOf<Pair<String, () -> Unit>>()
-        actions.add("安装到 Python 环境" to { installAstrBot(e) })
+        actions.add(astrLabel to { installAstrBot(e) })
         showActionsDialog(e.shownName, actions)
     }
 
@@ -1951,6 +1966,32 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
                             setTextColor(Color.parseColor(if (logged) "#2E7D32" else "#C62828"))
                         },
                     )
+                }
+                // 1.7.481：左侧显示各网盘当前 cookie（已登录的才显示，长文本单行截断）
+                val cookieBox = LinearLayout(context).apply { orientation = VERTICAL }
+                col.addView(cookieBox)
+                var shown = 0
+                for (plat in netdiskPlatforms) {
+                    if (!Netdisk.hasLoginTicket(plat.id)) continue
+                    val cookie = Netdisk.cookieOf(plat.id)
+                    if (cookie.isBlank()) continue
+                    shown++
+                    cookieBox.addView(
+                        TextView(context).apply {
+                            text = "${plat.name}: $cookie"
+                            textSize = 9f
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            setTextColor(color(R.color.textSub))
+                        },
+                    )
+                }
+                if (shown == 0) {
+                    cookieBox.addView(TextView(context).apply {
+                        text = "未登录任何网盘"
+                        textSize = 9f
+                        setTextColor(color(R.color.textSub))
+                    })
                 }
             }
             row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))

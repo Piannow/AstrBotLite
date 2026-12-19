@@ -12,6 +12,7 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.TextView
 import com.astrbot.lite.R
+import com.astrbot.lite.core.AccountManager
 import com.astrbot.lite.core.Config
 import com.astrbot.lite.service.BotService
 import com.astrbot.lite.ui.tabs.AccountTab
@@ -132,11 +133,14 @@ class MainActivity : Activity() {
 
     /** 之前启用过机器人：打开应用就自动启动，实现“点开即用” */
     private fun autoStartBotIfEnabled() {
-        if (Config.botEnabled) {
-            val e = BotService.engine()
-            if (e == null || !e.isRunning) {
-                BotService.start(this)
-            }
+        // 以账号自身的启用状态为准：关闭应用前在运行的账号，重新打开后要自动恢复运行；
+        // 主动停过的账号保持停止（旧版只看全局 botEnabled，停止操作不会被记住）
+        val accounts = AccountManager.loadAll()
+        val shouldStart = if (accounts.isEmpty()) Config.botEnabled else accounts.any { it.enabled }
+        if (!shouldStart) return
+        val e = BotService.engine()
+        if (e == null || !e.isRunning) {
+            BotService.start(this)
         }
     }
 

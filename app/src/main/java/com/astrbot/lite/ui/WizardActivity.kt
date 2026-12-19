@@ -278,6 +278,8 @@ class WizardActivity : Activity() {
         }
         saveFields()
         ensureAccountFromForm()
+        // 新配置好的账号默认启用：下次打开应用自动启动
+        com.astrbot.lite.core.AccountManager.setEnabled(com.astrbot.lite.core.AccountManager.activeId(), true)
         currentPersona().let { PersonaManager.setActive(it.id) }
         Config.initialized = true
         Config.botEnabled = true

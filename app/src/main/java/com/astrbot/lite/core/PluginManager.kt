@@ -783,6 +783,25 @@ object PluginManager {
 
     fun installed(id: String): PluginInfo? = installed().firstOrNull { it.id == id }
 
+    /** 1.7.481：市场版本是否高于已安装版本。支持 1.2.3 / v1.2 / 1.2.3-beta，忽略前导 v 与 -/+ 后缀 */
+    fun isNewerVersion(market: String?, installed: String?): Boolean {
+        if (market.isNullOrBlank()) return false
+        if (installed.isNullOrBlank()) return true
+        fun nums(v: String): List<Int> = v.trim()
+            .removePrefix("v").removePrefix("V")
+            .substringBefore("-").substringBefore("+")
+            .split(".").map { it.trim().toIntOrNull() ?: 0 }
+        val a = nums(market)
+        val b = nums(installed)
+        for (i in 0 until maxOf(a.size, b.size)) {
+            val av = a.getOrElse(i) { 0 }
+            val bv = b.getOrElse(i) { 0 }
+            if (av > bv) return true
+            if (av < bv) return false
+        }
+        return false
+    }
+
     /** 插件是否启用（引擎读取开关用） */
     fun isEnabled(id: String): Boolean = installed(id)?.enabled == true
 
@@ -885,6 +904,7 @@ object PluginManager {
                 File(target, "plugin.json").writeText(entry.copy(enabled = true).toJson())
             }
             Logs.info("插件“${entry.name} v${entry.version}”安装成功")
+            restoreLocalData(entry.id, backup) // 1.7.481：更新时保留用户配置与数据文件
             discardBackup(backup)
             QQPanelSync.requestSync()
             InstallProgress.finishFor(taskId, true, "安装成功")
@@ -1173,6 +1193,12 @@ object PluginManager {
             Logs.warn("[安装] 清理 Python 半成品失败: ${e.message}")
         }
         try {
+            // 1.7.479：懒解压插件的压缩包同样属于半成品，失败时必须删掉
+            PythonRuntime.pluginZipFile(pid)?.delete()
+        } catch (e: Exception) {
+            Logs.warn("[安装] 清理插件压缩包失败: ${e.message}")
+        }
+        try {
             pluginDir(pid).deleteRecursively()
         } catch (e: Exception) {
             Logs.warn("[安装] 清理插件目录失败: ${e.message}")
@@ -1190,6 +1216,16 @@ object PluginManager {
                 val pyTarget = PythonRuntime.pluginDir(pid) ?: File(Storage.dir("plugins_python"), pid)
                 copyTree(pyBk, pyTarget)
             }
+            // 1.7.479：懒解压插件的压缩包回滚
+            val zipBk = File(backup, "zip")
+            if (zipBk.isDirectory) {
+                zipBk.listFiles()?.forEach { f ->
+                    try {
+                        f.copyTo(File(PythonRuntime.zipHome(), f.name), overwrite = true)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
             Logs.info("[安装] 已恢复原插件 $pid（来自 ${backup.name}）")
         } catch (e: Exception) {
             Logs.err("[安装] 恢复原插件失败 $pid: ${e.message}（备份保留在 ${backup.absolutePath}）")
@@ -1203,12 +1239,22 @@ object PluginManager {
     private fun backupExistingPlugin(pid: String): File? {
         val liteDir = pluginDir(pid)
         val pyDir = PythonRuntime.pluginDir(pid)
-        if (!liteDir.isDirectory && pyDir?.isDirectory != true) return null
+        // 1.7.479：懒解压插件只有压缩包，也要一起备份，否则升级失败时旧版本会丢
+        val pyZip = try {
+            PythonRuntime.pluginZipFile(pid)
+        } catch (_: Exception) {
+            null
+        }
+        if (!liteDir.isDirectory && pyDir?.isDirectory != true && pyZip == null) return null
         val backup = File(dir(), "_backup_${pid}_${System.currentTimeMillis()}")
         return try {
             backup.mkdirs()
             if (liteDir.isDirectory) copyTree(liteDir, File(backup, "lite"))
             if (pyDir != null && pyDir.isDirectory) copyTree(pyDir, File(backup, "py"))
+            if (pyZip != null) {
+                val zdir = File(backup, "zip").apply { mkdirs() }
+                pyZip.copyTo(File(zdir, pyZip.name), overwrite = true)
+            }
             Logs.info("[安装] 已备份原插件 $pid → ${backup.name}")
             backup
         } catch (e: Exception) {
@@ -1221,6 +1267,63 @@ object PluginManager {
     private fun discardBackup(backup: File?) {
         if (backup == null) return
         runCatching { backup.deleteRecursively() }
+    }
+
+    /**
+     * 1.7.481：更新插件时保留本地数据（用户明确要求"本地数据完全不被覆盖"）。
+     * 从安装前的整目录备份中：
+     *  - lite/plugin.json 的 config/enabled/trigger 合并回新 plugin.json；
+     *  - lite/ 与 py/ 下"新目录里不存在"的用户数据文件原样拷回（同名程序文件以新包为准）。
+     * 安装成功、丢弃备份之前调用。失败只记日志，不影响安装结果。
+     */
+    private fun restoreLocalData(pkgId: String, backup: File?) {
+        if (backup == null || !backup.isDirectory) return
+        try {
+            // ① Lite plugin.json：保留用户配置/开关/触发方式
+            val oldJson = File(backup, "lite/plugin.json")
+            val newJson = pluginDir(pkgId).let { File(it, "plugin.json") }
+            if (oldJson.isFile && newJson.isFile) {
+                val old = PluginInfo.fromJson(oldJson.readText())
+                val cur = PluginInfo.fromJson(newJson.readText())
+                newJson.writeText(cur.copy(
+                    enabled = old.enabled,
+                    trigger = old.trigger,
+                    config = old.config,
+                ).toJson())
+                Logs.info("[更新] 已保留 $pkgId 的用户配置/开关/触发方式")
+            }
+            // ② 用户数据文件：备份里存在、新目录里不存在的，拷回
+            for ((sub, live) in listOf(
+                "lite" to pluginDir(pkgId),
+                "py" to PythonRuntime.pluginDir(pkgId),
+            )) {
+                val backupRoot = File(backup, sub)
+                if (!backupRoot.isDirectory) continue
+                // 1.7.482：新插件是懒解压（无真实目录、只有 zip）→ 把旧用户数据合并进 zip 包内
+                if (live == null || !live.isDirectory) {
+                    if (sub == "py" && PythonRuntime.pluginZipFile(pkgId) != null) {
+                        PythonRuntime.mergeDataIntoZip(pkgId, backupRoot)
+                    }
+                    continue
+                }
+                fun walk(src: File, rel: String) {
+                    src.listFiles()?.forEach { f ->
+                        val r = if (rel.isEmpty()) f.name else "$rel/${f.name}"
+                        if (f.isDirectory) {
+                            walk(f, r)
+                        } else if (f.isFile && !File(live, r).exists()) {
+                            val out = File(live, r)
+                            out.parentFile?.mkdirs()
+                            f.copyTo(out, overwrite = false)
+                        }
+                    }
+                }
+                walk(backupRoot, "")
+            }
+            Logs.info("[更新] 已保留 $pkgId 的用户数据文件（新包同名文件以新版本为准）")
+        } catch (e: Exception) {
+            Logs.warn("[更新] 保留 $pkgId 本地数据失败（新版本已装好）: ${e.message}")
+        }
     }
 
     /** 目录树拷贝（目标不存在则创建）。失败抛异常，由调用方决定回滚策略。 */
@@ -1269,6 +1372,7 @@ object PluginManager {
                 InstallProgress.finishFor(taskId, false, "已取消安装（残留已清理）")
                 return false
             }
+            if (pid.isNotBlank()) restoreLocalData(pid, backup) // 1.7.481：更新时保留用户配置与数据文件
             InstallProgress.finishFor(taskId, true, "安装成功")
             discardBackup(backup)
             if (InstallProgress.isCancelled()) return false
@@ -2562,29 +2666,43 @@ object PluginManager {
     )
     private val ASTRBOT_HOOK_LABELS = ASTRBOT_HOOKS.toMap()
 
-    /** hook 静态扫描缓存：pluginId → (插件目录 mtime, hook 列表) */
-    private val pluginHookCache = ConcurrentHashMap<String, Pair<Long, List<String>>>()
+    /** hook 静态扫描缓存：pluginId → (目录 mtime / zip 路径+mtime+长度, hook 列表) */
+    private val pluginHookCache = ConcurrentHashMap<String, Pair<String, List<String>>>()
 
     fun hookLabel(kind: String): String = ASTRBOT_HOOK_LABELS[kind] ?: kind
 
-    /** 读取插件源码中注册的 AstrBot hook（静态扫描，避免为了展示按钮而提前执行插件代码） */
+    /**
+     * 读取插件源码中注册的 AstrBot hook（纯静态扫描，不执行插件代码）。
+     * 1.7.480：懒解压插件不落盘，改为把 zip 当虚拟目录读 .py 文本，
+     * 这样插件页展示 hook 不会把压缩包解压（真正的执行阶段才按需解压）。
+     */
     fun hooksOf(id: String): List<String> {
         val root = try {
             PythonRuntime.pluginDir(id)
         } catch (_: Exception) {
             null
-        } ?: return emptyList()
-        val stamp = root.lastModified()
+        }
+        val zip = if (root == null) try {
+            PythonRuntime.pluginZipFile(id)
+        } catch (_: Exception) {
+            null
+        } else null
+        if (root == null && zip == null) return emptyList()
+
+        // 缓存戳：真实目录用 mtime，压缩包用 路径+mtime+长度（整体替换会变）
+        val stamp = if (zip != null) "zip:" + zip.absolutePath + ":" + zip.lastModified() + ":" + zip.length()
+                    else root!!.lastModified().toString()
         pluginHookCache[id]?.takeIf { it.first == stamp }?.let { return it.second }
+
+        val texts: List<String> = if (root != null) {
+            val files = mutableListOf<File>()
+            collectPyFiles(root, files, 0)
+            files.mapNotNull { f -> try { f.readText() } catch (_: Exception) { null } }
+        } else {
+            readZipPyTexts(zip!!)
+        }
         val found = linkedSetOf<String>()
-        val files = mutableListOf<File>()
-        collectPyFiles(root, files, 0)
-        for (f in files) {
-            val text = try {
-                f.readText()
-            } catch (_: Exception) {
-                continue
-            }
+        for (text in texts) {
             if (text.isEmpty()) continue
             for ((kind, _) in ASTRBOT_HOOKS) {
                 if (kind in found) continue
@@ -2596,6 +2714,44 @@ object PluginManager {
         pluginHookCache[id] = stamp to out
         if (out.isNotEmpty()) Logs.info("[Hook] 插件 $id 注册 ${out.size} 个 hook：${out.joinToString("、")}")
         return out
+    }
+
+    /** zip 虚拟目录：读取所有符合条件的 .py 文本（与 collectPyFiles 的过滤口径一致） */
+    private fun readZipPyTexts(zip: File): List<String> {
+        val out = mutableListOf<String>()
+        try {
+            java.util.zip.ZipFile(zip).use { zf ->
+                val en = zf.entries()
+                while (en.hasMoreElements()) {
+                    val e = en.nextElement()
+                    if (e.isDirectory) continue
+                    val name = e.name.replace('\\', '/')
+                    if (!name.endsWith(".py") || scanJunkPath(name)) continue
+                    if (name.count { it == '/' } > 5) continue
+                    if (e.size !in 1L..(2L * 1024 * 1024)) continue
+                    val text = try {
+                        zf.getInputStream(e).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    out.add(text)
+                    if (out.size >= 300) break
+                }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
+    /** zip 条目是否属于扫描时跳过的缓存/开发期路径（仅影响 hook/AI 扫描列表，不删磁盘文件；1.7.482 起解压已完全保留包内内容） */
+    private fun scanJunkPath(rel: String): Boolean {
+        val parts = rel.split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return true
+        for (p in parts.dropLast(1)) {
+            when (p.lowercase()) {
+                ".git", ".github", ".vscode", ".idea", "__pycache__", "node_modules" -> return true
+            }
+        }
+        return false
     }
 
     private fun collectPyFiles(dir: File, out: MutableList<File>, depth: Int) {
@@ -2640,6 +2796,11 @@ object PluginManager {
         } catch (_: Exception) {
             return null
         }
+        return parseSkillText(text, fallbackName, sourceLabel)
+    }
+
+    /** 解析 SKILL.md 文本（真实目录与 zip 虚拟目录共用同一套语义） */
+    private fun parseSkillText(text: String, fallbackName: String, sourceLabel: String): LlmSkill? {
         var name = fallbackName
         var desc = ""
         val fm = Regex("""^---\s*\r?\n([\s\S]*?)\r?\n---""").find(text)
@@ -2691,19 +2852,68 @@ object PluginManager {
         dir.lastModified().toString()
     }
 
+    /**
+     * zip 虚拟目录：读取 skills/ 下的 SKILL.md（兼容 zip 顶层包装目录）。
+     * 语义与 loadSkillDir 一致：支持 skills/SKILL.md 与 skills/<技能名>/SKILL.md。
+     */
+    private fun readZipSkills(zip: File, sourceLabel: String): List<LlmSkill> {
+        val out = mutableListOf<LlmSkill>()
+        try {
+            java.util.zip.ZipFile(zip).use { zf ->
+                val en = zf.entries()
+                while (en.hasMoreElements()) {
+                    val e = en.nextElement()
+                    if (e.isDirectory) continue
+                    val name = e.name.replace('\\', '/')
+                    if (!name.substringAfterLast('/').equals("SKILL.md", ignoreCase = true)) continue
+                    if (e.size > 2L * 1024 * 1024) continue
+                    // 定位 skills/ 段（大小写不敏感），其后允许 0 或 1 层子目录
+                    val lower = name.lowercase()
+                    val idx = lower.indexOf("/skills/").takeIf { it >= 0 }
+                        ?: if (lower.startsWith("skills/")) -1 else continue
+                    val after = if (idx >= 0) name.substring(idx + "/skills/".length)
+                                else name.substring("skills/".length)
+                    val segs = after.split('/').filter { it.isNotEmpty() }
+                    // 仅允许 skills/SKILL.md 或 skills/<技能名>/SKILL.md，再深不算
+                    if (segs.isEmpty() || segs.size > 2) continue
+                    val fallback = if (segs.size == 1) "skills" else segs[0]
+                    val text = try {
+                        zf.getInputStream(e).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    parseSkillText(text, fallback, sourceLabel)?.let { out.add(it) }
+                    if (out.size >= 300) break
+                }
+            }
+        } catch (_: Exception) {}
+        return out
+    }
+
     /** 插件自带 skills/ 下的全部技能（按 SKILL.md 文件戳缓存，避免每条消息重复读盘） */
     private fun pluginSkillsOf(p: PluginInfo): List<LlmSkill> {
         val root = try {
             PythonRuntime.pluginDir(p.id)
         } catch (_: Exception) {
             null
-        } ?: return emptyList()
-        val skillsDir = locateSkillsDir(root) ?: return emptyList()
-        val stamp = skillStamp(skillsDir)
+        }
+        val zip = if (root == null) try {
+            PythonRuntime.pluginZipFile(p.id)
+        } catch (_: Exception) {
+            null
+        } else null
+        if (root == null && zip == null) return emptyList()
+
+        val stamp = if (zip != null) "zip:" + zip.absolutePath + ":" + zip.lastModified() + ":" + zip.length()
+                    else {
+                        val skillsDir = locateSkillsDir(root!!) ?: return emptyList()
+                        skillStamp(skillsDir)
+                    }
         val cached = pluginSkillCache[p.id]
         if (cached != null && cached.first == stamp) return cached.second
-        val out = loadSkillDir(skillsDir, "插件自带的 skills/")
-        if (out.isNotEmpty()) Logs.info("[技能] 插件 ${p.name} 提供 ${out.size} 个 skills/ 技能")
+        val out = if (zip != null) readZipSkills(zip, "插件自带的 skills/")
+                 else loadSkillDir(locateSkillsDir(root!!) ?: return emptyList(), "插件自带的 skills/")
+        if (out.isNotEmpty()) Logs.info("[技能] 插件 ${p.name} 提供 ${out.size} 个 skills/ 技能（${if (zip != null) "zip 虚拟目录" else "真实目录"}）")
         pluginSkillCache[p.id] = stamp to out
         return out
     }

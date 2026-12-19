@@ -153,6 +153,20 @@ object Config {
         get() = sp.getString("qq_panel_items", "") ?: ""
         set(v) = sp.edit().putString("qq_panel_items", v).apply()
 
+    // 多账号：每个 AppID 的面板 ID / 上次同步内容各存一份。
+    // 旧版全局单份，两个账号交替启动时会互相覆盖，第二个账号永远被判定为「无变化」而不同步。
+    fun qqPanelIdsOf(appId: String): String =
+        sp.getString("qq_panel_ids_" + appId, "") ?: ""
+
+    fun setQqPanelIdsOf(appId: String, v: String) =
+        sp.edit().putString("qq_panel_ids_" + appId, v).apply()
+
+    fun qqPanelItemsOf(appId: String): String =
+        sp.getString("qq_panel_items_" + appId, "") ?: ""
+
+    fun setQqPanelItemsOf(appId: String, v: String) =
+        sp.edit().putString("qq_panel_items_" + appId, v).apply()
+
     // ---------- v1.5.0 知识库 ----------
     var knowledgeEnabled: Boolean
         get() = sp.getBoolean("knowledge_enabled", false)

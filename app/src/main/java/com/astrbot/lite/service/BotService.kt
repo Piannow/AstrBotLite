@@ -12,6 +12,7 @@ import android.os.PowerManager
 import com.astrbot.lite.R
 import com.astrbot.lite.core.AccountManager
 import com.astrbot.lite.core.BotEngine
+import com.astrbot.lite.core.Config
 import com.astrbot.lite.core.Logs
 import java.util.concurrent.ConcurrentHashMap
 
@@ -84,6 +85,9 @@ class BotService : Service() {
 
         fun startAccount(ctx: Context, accountId: String, enable: Boolean = true) {
             appCtx = ctx.applicationContext
+            // 先落盘「启用状态」：关应用前是启动的，下次打开要自动启动；停过的保持停止
+            AccountManager.setEnabled(accountId, enable)
+            Config.botEnabled = AccountManager.anyEnabled()
             val i = Intent(ctx, BotService::class.java)
                 .setAction(ACTION_ACCOUNT)
                 .putExtra("account_id", accountId)
@@ -144,21 +148,34 @@ class BotService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    /** 只启动当前账号；没有账号时才用全局兜底引擎 */
+    /** 启动所有「启用中」的账号：关闭应用前在运行的，重新打开后自动恢复运行 */
     private fun startActive() {
         startForeground(NOTIF_ID, buildNotification("正在运行"))
-        acquireWakeLock()
-        val id = AccountManager.activeId()
-        if (id.isBlank()) {
+        val all = AccountManager.loadAll()
+        if (all.isEmpty()) {
+            // 完全没有账号：沿用旧的全局凭证兜底引擎
+            acquireWakeLock()
             val e = unbound ?: BotEngine(this, "").also { unbound = it }
             e.start()
             return
         }
-        val e = engineFor(id, this)
-        if (e != null) {
-            e.start()
-        } else {
-            Logs.warn("[BotService] 当前账号未配置完整，未启动（account=$id）")
+        val enabled = all.filter { it.enabled }
+        if (enabled.isEmpty()) {
+            // 用户主动停过所有账号：不要假装在跑，服务直接收工
+            Logs.info("[BotService] 没有启用中的账号，不自动启动")
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        acquireWakeLock()
+        for (a in enabled) {
+            val e = engineFor(a.id, this)
+            if (e != null) {
+                e.start()
+            } else {
+                Logs.warn("[BotService] 账号「${a.name}」未配置完整，未启动（account=${a.id}）")
+            }
         }
     }
 

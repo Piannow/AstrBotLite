@@ -26,6 +26,10 @@ object PythonRuntime {
 
     private var ctxRef: Context? = null
     private lateinit var apyDir: File
+
+    /** 1.7.479：懒解压——未使用的插件只保留压缩包（省掉解压副本），目录在首次触发时才生成 */
+    private lateinit var apyZipDir: File
+    private val extractLock = Any()
     private val ready = AtomicBoolean(false)
     private val lock = java.util.concurrent.locks.ReentrantLock()
 
@@ -35,6 +39,7 @@ object PythonRuntime {
         val ctx = context.applicationContext
         ctxRef = ctx
         apyDir = File(ctx.filesDir, "apy").apply { mkdirs() }
+        apyZipDir = File(ctx.filesDir, "apy_zip").apply { mkdirs() }
         // 释放垫片
         val shimDir = File(apyDir, "_shim").apply { mkdirs() }
         try {
@@ -64,6 +69,13 @@ object PythonRuntime {
                     val shimDir = File(apyDir, "_shim")
                     if (shimDir.exists()) {
                         py.getModule("sys")?.get("path")?.callAttr("insert", 0, shimDir.absolutePath)
+                    }
+                    // 1.7.479：禁止写 .pyc 缓存——插件 import 时不再生成 __pycache__
+                    //（.pyc 通常是 .py 的 1.5~2 倍，装十几个插件能白占好几 MB）
+                    try {
+                        py.getModule("sys")?.put("dont_write_bytecode", true)
+                    } catch (e: Exception) {
+                        Logs.warn("关闭 pycache 写入失败: ${e.message}")
                     }
                     ready.set(true)
                     Logs.info("Python 统一环境就绪")
@@ -132,18 +144,134 @@ object PythonRuntime {
 
     // ---------------- 插件安装 ----------------
 
-    /** 把 AstrBot 插件 zip（原始）装进统一 Python 目录。返回是否成功。
-     *  onEntry(已解压条目, 总条目[-1 未知]) 供安装进度显示（1.7.87） */
+    /**
+     * 把 AstrBot 插件 zip（原始）装进统一 Python 目录。返回是否成功。
+     *
+     * 1.7.479 起分两种落盘方式（对插件行为无差别）：
+     * - 含 Web 视图（views/pages/webui…）→ 立即解压：WebView 与离线 Web 转换必须读真实文件；
+     * - 其余（纯命令/工具插件）→ **只保存压缩包**，首次被命令/工具/接口触发时才解压（懒解压），
+     *   插件真正用起来之前不占解压副本的空间。
+     *
+     * onEntry(已解压条目, 总条目[-1 未知]) 供安装进度显示（1.7.87）
+     */
     fun installZip(
         id: String,
         bytes: ByteArray,
         onEntry: ((Int, Int) -> Unit)? = null,
         shouldCancel: () -> Boolean = { false },
     ): Boolean {
-        val dir = File(apyDir, id).apply {
-            deleteRecursively()
-            mkdirs()
+        val dir = File(apyDir, id)
+        val zipFile = File(apyZipDir, "$id.zip")
+        synchronized(extractLock) {
+            dir.deleteRecursively()
+            zipFile.delete()
         }
+        return try {
+            if (hasWebView(bytes)) {
+                val ok = extractZip(dir, bytes, onEntry, shouldCancel)
+                if (ok) {
+                    Logs.info("插件 $id 已解压（含 Web 视图，需真实文件）")
+                    synchronized(extractLock) { zipFile.delete() }
+                }
+                ok
+            } else {
+                if (shouldCancel()) return false
+                zipFile.parentFile?.mkdirs()
+                zipFile.writeBytes(bytes)
+                onEntry?.invoke(1, 1)
+                Logs.info("插件 $id 已保存为压缩包（${bytes.size / 1024}KB），首次使用时解压省空间")
+                true
+            }
+        } catch (ex: Exception) {
+            Logs.err("Python 插件 $id 安装失败: ${ex.message}")
+            false
+        }
+    }
+
+    /** 1.7.479：懒解压——压缩包在、目录不在时解压一次，成功后删掉压缩包（不留双份） */
+    fun ensureExtracted(id: String): Boolean {
+        val dirName = try {
+            aliasDir(id)
+        } catch (_: Exception) {
+            id
+        }
+        val dir = File(apyDir, dirName)
+        if (dir.isDirectory) return true
+        val zip = File(apyZipDir, "$dirName.zip")
+        if (!zip.isFile) return false
+        synchronized(extractLock) {
+            if (dir.isDirectory) return true
+            val bytes = try {
+                zip.readBytes()
+            } catch (_: Exception) {
+                return false
+            }
+            val t0 = System.currentTimeMillis()
+            val ok = extractZip(dir, bytes)
+            if (ok) {
+                zip.delete()
+                Logs.info(
+                    "插件 $dirName 首次使用，已解压（${bytes.size / 1024}KB，耗时 ${System.currentTimeMillis() - t0}ms）",
+                )
+            }
+            return ok
+        }
+    }
+
+    /** zip 内是否含 Web 视图目录（有则必须解压：WebView 只能读真实文件） */
+    private fun hasWebView(bytes: ByteArray): Boolean = try {
+        java.util.zip.ZipInputStream(ByteArrayInputStream(bytes)).use { z ->
+            var found = false
+            var e = z.nextEntry
+            while (e != null) {
+                if (isWebViewPath(e.name)) {
+                    found = true
+                    break
+                }
+                e = z.nextEntry
+            }
+            found
+        }
+    } catch (_: Exception) {
+        true // 解析异常按"含 Web 视图"处理，宁可多解压也别让 WebUI 白屏
+    }
+
+    /** 只看压缩包条目名判断有没有 Web 视图（不读数据，用于避免无谓解压） */
+    private fun zipHasWebView(zip: File): Boolean = try {
+        java.util.zip.ZipFile(zip).use { z ->
+            val en = z.entries()
+            var found = false
+            while (en.hasMoreElements()) {
+                if (isWebViewPath(en.nextElement().name)) {
+                    found = true
+                    break
+                }
+            }
+            found
+        }
+    } catch (_: Exception) {
+        true
+    }
+
+    private fun isWebViewPath(rawName: String): Boolean {
+        val n = rawName.replace('\\', '/').lowercase()
+        return n.startsWith("views/") || n.startsWith("pages/") || n.startsWith("webui/") ||
+            n.startsWith("ui/") || n.startsWith("web/") ||
+            n.contains("/views/") || n.contains("/pages/") || n.contains("/webui/")
+    }
+
+    /** 1.7.482：不再过滤 zip 内任何条目——完全保留插件包内容（含 pyc 缓存、README、LICENSE 等）。
+     *  只保留 Zip Slip 越界防护（见 extractZip）与 zip 炸弹上限。 */
+
+    /** 真正解压 zip 到 dir（含 zip 炸弹上限；完全保留包内条目），失败返回 false */
+    private fun extractZip(
+        dir: File,
+        bytes: ByteArray,
+        onEntry: ((Int, Int) -> Unit)? = null,
+        shouldCancel: () -> Boolean = { false },
+    ): Boolean {
+        dir.deleteRecursively()
+        dir.mkdirs()
         return try {
             // 先数条目总数（zip 目录可随机访问；失败则总进度用 -1 表示未知）
             val total = try {
@@ -186,7 +314,7 @@ object PythonRuntime {
                 // 必须在判断 isDirectory 之前统一按 / 处理。
                 val entryName = e.name.replace('\\', '/')
                 if (entryName.isEmpty()) {
-                    // 根条目，跳过
+                    // 根条目跳过
                 } else if (e.isDirectory || entryName.endsWith("/")) {
                     File(dir, entryName).mkdirs()
                 } else {
@@ -210,7 +338,7 @@ object PythonRuntime {
             }
             true
         } catch (ex: Exception) {
-            Logs.err("Python 插件 $id 解压失败: ${ex.message}")
+            Logs.err("Python 插件解压失败（${dir.name}）: ${ex.message}")
             false
         }
     }
@@ -234,7 +362,13 @@ object PythonRuntime {
     }
 
     fun uninstall(id: String) {
-        File(apyDir, id).deleteRecursively()
+        val dirName = try {
+            aliasDir(id)
+        } catch (_: Exception) {
+            id
+        }
+        File(apyDir, dirName).deleteRecursively()
+        File(apyZipDir, "$dirName.zip").delete()
     }
 
     // ---------------- 插件 id → 安装目录别名 ----------------
@@ -298,6 +432,13 @@ object PythonRuntime {
             return null // 无可加载视图 → 不出按钮（诚实）
         }
         // 先按别名解析真实安装目录（id 可能是转换器回退值，与目录名不一致）
+        // 1.7.479：懒解压的插件——压缩包里确实有 Web 视图才解压，纯命令插件不因打开菜单而占空间
+        val dirName0 = aliasDir(id)
+        if (!File(apyDir, dirName0).isDirectory) {
+            val zip = File(apyZipDir, "$dirName0.zip")
+            if (!zip.isFile || !zipHasWebView(zip)) return null
+            ensureExtracted(id)
+        }
         val d = File(apyDir, aliasDir(id))
         // ① 标准布局：apy/{id}/webui 等
         resolve(d)?.let { return it }
@@ -339,8 +480,105 @@ object PythonRuntime {
     /** AstrBot 数据根（<files>/astrbot_data）：data/skills、workspaces、plugin_data 都在这里 */
     fun astrBotDataRoot(): File? = ctxRef?.let { File(it.filesDir, "astrbot_data") }
 
-    /** 判断某插件是否装进了 Python 环境（有目录即视为"原生 Python 插件"） */
-    fun hasPlugin(id: String): Boolean = File(apyDir, aliasDir(id)).exists()
+    /** 判断某插件是否装进了 Python 环境（已解压目录，或待解压的压缩包） */
+    fun hasPlugin(id: String): Boolean {
+        val dirName = try {
+            aliasDir(id)
+        } catch (_: Exception) {
+            id
+        }
+        return File(apyDir, dirName).exists() || File(apyZipDir, "$dirName.zip").isFile
+    }
+
+    /** 懒解压插件的压缩包文件（不存在返回 null）：安装备份/回滚用 */
+    fun pluginZipFile(id: String): File? {
+        val dirName = try {
+            aliasDir(id)
+        } catch (_: Exception) {
+            id
+        }
+        return File(apyZipDir, "$dirName.zip").takeIf { it.isFile }
+    }
+
+    /** 压缩包存放目录（备份恢复时写回用） */
+    fun zipHome(): File = apyZipDir
+
+    /**
+     * 1.7.482：懒解压插件（只有 zip、无真实目录）更新时，把旧的用户数据合并进新 zip 包内。
+     * 逐条目原样复制新包内容（含 pyc/README 等，不做任何过滤），再从 dataDir 拷入"新包里不存在"的用户文件；
+     * 目标为临时文件，成功后原子替换，失败保留原包。
+     * @param id 插件 id（决定 apy_zip/{id}.zip）
+     * @param dataDir 旧用户数据目录（backup/py 的整目录拷贝）
+     * @return 是否实际写入了用户数据
+     */
+    fun mergeDataIntoZip(id: String, dataDir: File?): Boolean {
+        val dirName = try {
+            aliasDir(id)
+        } catch (_: Exception) {
+            id
+        }
+        val zip = File(apyZipDir, "$dirName.zip")
+        if (!zip.isFile || dataDir == null || !dataDir.isDirectory) return false
+
+        val existing = HashSet<String>()
+        try {
+            java.util.zip.ZipFile(zip).use { zf ->
+                val en = zf.entries()
+                while (en.hasMoreElements()) existing.add(en.nextElement().name.replace('\\', '/'))
+            }
+        } catch (_: Exception) {}
+        val additions = ArrayList<Pair<String, File>>()
+        fun walk(src: File, rel: String) {
+            src.listFiles()?.forEach { f ->
+                val r = if (rel.isEmpty()) f.name else "$rel/${f.name}"
+                if (f.isDirectory) walk(f, r)
+                else if (f.isFile) {
+                    val name = r.replace('\\', '/')
+                    // 新包里已有的同名文件以新版本为准，不覆盖；也避免 ZipEntry 重复
+                    if (!existing.contains(name)) additions.add(name to f)
+                }
+            }
+        }
+        walk(dataDir, "")
+        if (additions.isEmpty()) return false
+
+        val tmp = File(apyZipDir, ".$dirName.merge.${System.currentTimeMillis()}.zip")
+        return try {
+            java.util.zip.ZipInputStream(zip.inputStream().buffered()).use { zis ->
+                java.util.zip.ZipOutputStream(tmp.outputStream().buffered()).use { zos ->
+                    var e = zis.nextEntry
+                    while (e != null) {
+                        if (!e.isDirectory) {
+                            zos.putNextEntry(java.util.zip.ZipEntry(e.name))
+                            zis.copyTo(zos)
+                            zos.closeEntry()
+                        }
+                        e = zis.nextEntry
+                    }
+                    for ((name, f) in additions) {
+                        zos.putNextEntry(java.util.zip.ZipEntry(name))
+                        f.inputStream().use { it.copyTo(zos) }
+                        zos.closeEntry()
+                    }
+                }
+            }
+            if (tmp.length() <= 0L) {
+                tmp.delete()
+                return false
+            }
+            zip.delete()
+            if (!tmp.renameTo(zip)) {
+                tmp.copyTo(zip, overwrite = true)
+                tmp.delete()
+            }
+            Logs.info("[更新] 已把 $dirName 的 ${additions.size} 个用户数据文件合并回懒解压 zip")
+            true
+        } catch (ex: Exception) {
+            Logs.warn("[更新] 合并 $dirName 用户数据进 zip 失败（新版本仍可用）: ${ex.message}")
+            tmp.delete()
+            false
+        }
+    }
 
     /** 已记过日志的导入失败（去重：同一 pid+原因只打一次，避免刷屏） */
     private val importErrorLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -411,9 +649,10 @@ object PythonRuntime {
             val shimMod = py.getModule("astralite_shim") ?: throw IllegalStateException("垫片未加载")
             val dispatchFn = shimMod.get("dispatch") ?: throw IllegalStateException("垫片缺 dispatch")
             // 分发前把插件 id 映射为真实安装目录名（别名），垫片才能找到 main.py
-            val idsJson = JSONArray().apply {
-                pluginIds.map { aliasDir(it) }.distinct().forEach { put(it) }
-            }.toString()
+            val mapped = pluginIds.map { aliasDir(it) }.distinct()
+            // 1.7.479：懒解压——被触发的插件若只有压缩包，这里先解压一次
+            mapped.forEach { ensureExtracted(it) }
+            val idsJson = JSONArray().apply { mapped.forEach { put(it) } }.toString()
             // 各插件的配置（plugin.json config → {key: value}），注入垫片 context.config
             val cfgJson = JSONObject()
             for (pid in pluginIds) {
@@ -461,9 +700,9 @@ object PythonRuntime {
             val py = Python.getInstance()
             val shimMod = py.getModule("astralite_shim") ?: return null
             val fn = shimMod.get("handle_button_interaction") ?: return null
-            val idsJson = JSONArray().apply {
-                pluginIds.map { aliasDir(it) }.distinct().forEach { put(it) }
-            }.toString()
+            val mapped = pluginIds.map { aliasDir(it) }.distinct()
+            mapped.forEach { ensureExtracted(it) }
+            val idsJson = JSONArray().apply { mapped.forEach { put(it) } }.toString()
             val out = fn.call(idsJson, payloadJson)
             val o = JSONObject(consumeLogs(out.toString()))
             o.optJSONObject("import_errors")?.let { ie ->
@@ -520,6 +759,8 @@ object PythonRuntime {
                 // 1.7.89 修复：与 dispatch 同款别名映射——转换插件 id 常为 converted_plugin
                 // 等兜底值 ≠ 安装目录名；不映射则垫片查不到目录 → 注册表空 → 页面按钮全 404
                 val ids = JSONArray().apply { pluginIds.distinct().forEach { put(aliasDir(it)) } }.toString()
+                // 1.7.479：懒解压——WebUI 接口调用时先把压缩包解开
+                pluginIds.distinct().forEach { ensureExtracted(it) }
                 val out = fn.call(ids, method, path, queryJson, bodyJson, configsJson)
                 val outStr = consumeLogs(out?.toString() ?: err("插件接口空响应"))
                 // 可观测性（1.7.90）：垫片报回的 import 失败必须落日志——真机"页面点了没反应"
@@ -658,6 +899,8 @@ object PythonRuntime {
         val ids = JSONArray().apply { pluginIds.forEach { put(it) } }.toString()
         return submitBridge(12L) {
             try {
+                // 1.7.479：懒解压——读取工具列表会 import 插件，先把压缩包解开
+                pluginIds.forEach { ensureExtracted(it) }
                 val fn = Python.getInstance().getModule("astralite_shim")?.get("list_llm_tools_json")
                     ?: return@submitBridge null
                 val arr = JSONArray(fn.call(ids)?.toString() ?: "[]")
@@ -710,6 +953,12 @@ object PythonRuntime {
      */
     fun runLlmHooks(kind: String, payloadJson: String): String? {
         if (!ready.get()) return null
+        // 1.7.480：hook 执行依赖 shim 从真实目录 import 插件；懒解压插件首次触发 hook 时先落盘，
+        //  静态展示（hooksOf/skillsOf）仍只读 zip，不因查看插件信息而解压。
+        try {
+            val ids = org.json.JSONObject(payloadJson).optJSONArray("ids")
+            if (ids != null) for (i in 0 until ids.length()) ensureExtracted(ids.optString(i))
+        } catch (_: Exception) {}
         // 1.7.207：同款有界池，避免旧版“每次 hook 新建非守护线程”在长会话里累积
         if (bridgeStuck.get() >= BRIDGE_MAX_STUCK) return null
         return submitBridge(HOOK_TIMEOUT_SEC) {

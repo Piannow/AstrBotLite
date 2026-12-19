@@ -165,8 +165,9 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
             },
         )
 
-        // 主体：左侧滚动设置项 + 右侧竖排工具按钮（窄屏改为上下）
+        // 主体：上方滚动设置项 + 底部横排工具按钮（不再在右侧竖排占一列宽度）
         val mainRow = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
             setPadding(0, dp(12), 0, 0)
         }
         this.mainRow = mainRow
@@ -190,20 +191,17 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         mainRow.addView(
             scroll,
             LinearLayout.LayoutParams(
-                0,
                 ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
                 1f,
             ),
         )
 
+        // 1.7.477：工具按钮不再固定悬浮在底部，作为列表末项跟设置项一起滚动
         val toolCol = LinearLayout(context).apply {
-            orientation = VERTICAL
+            orientation = LinearLayout.HORIZONTAL
         }
         this.toolCol = toolCol
-        mainRow.addView(
-            toolCol,
-            LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT),
-        )
         addToolBtn(toolCol, "知识库", ICON_BOOK) {
             act.startActivity(Intent(act, KnowledgeActivity::class.java))
         }
@@ -437,6 +435,18 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
             lpWrap,
         )
 
+        // 工具按钮跟在「对话记录」下面（随列表滚动，不占右侧一列、也不固定悬浮）
+        col.addView(
+            toolCol,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(12)
+                bottomMargin = dp(4)
+            },
+        )
+
         // 关于
         col.addView(section("关于"))
         col.addView(
@@ -467,8 +477,7 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
     }
 
     private fun addToolBtn(toolCol: LinearLayout, label: String, icon: Int, onclick: () -> Unit) {
-        // 1.7.399：正方形按钮（76×76dp，直角），上半自绘功能图案、下半文字。
-        // 图案为 Canvas 线稿绘制（非 emoji），实色描边清晰可见；焦点高亮保持直角。
+        // 1.7.399：自绘图标按钮；1.7.476 起统一放在底部横排，按可用宽度等分
         val side = dp(76)
         val box = LinearLayout(context).apply {
             orientation = VERTICAL
@@ -504,10 +513,11 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         )
         toolCol.addView(
             box,
-            LinearLayout.LayoutParams(side, side).apply {
-                bottomMargin = dp(6)
-                gravity = Gravity.CENTER_HORIZONTAL
-            },
+            LinearLayout.LayoutParams(
+                0,
+                minOf(side, dp(64)),
+                1f,
+            ).apply { marginEnd = dp(6) },
         )
     }
 
@@ -676,49 +686,29 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         DpadFocus.syncBase(btnBlack)
     }
 
-    /** 横竖屏切换后原地重排两栏方向与日志高度，保留开关/名单等输入状态 */
+    /** 横竖屏切换后原地重排日志高度与底部工具按钮宽度，保留开关/名单等输入状态 */
     fun relayout() {
         val row = mainRow ?: return
         val narrow = com.astrbot.lite.ui.ScreenUtil.isNarrow(context)
         val bounds = com.astrbot.lite.ui.ScreenUtil.bounds(context)
-        row.orientation = if (narrow) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        // 工具按钮固定在底部横排：宽屏也不再占用右侧一整列
+        row.orientation = LinearLayout.VERTICAL
         val scrollView = row.getChildAt(0)
         scrollView?.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            if (narrow) 0 else ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
             1f,
         )
         val tc = toolCol
         if (tc != null) {
-            if (narrow) {
-                // 窄屏：工具按钮改成紧凑的单行横排，不再竖着吃掉整块高度；
-                // 竖排会让按钮列挤在内容中间、把后面的设置项顶出屏幕。
-                tc.orientation = LinearLayout.HORIZONTAL
-                tc.setPadding(0, dp(8), 0, 0)
-                tc.layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                )
-                for (i in 0 until tc.childCount) {
-                    tc.getChildAt(i).layoutParams = LinearLayout.LayoutParams(
-                        0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        1f,
-                    ).apply { bottomMargin = 0 }
-                }
-            } else {
-                tc.orientation = LinearLayout.VERTICAL
-                tc.setPadding(dp(8), 0, 0, 0)
-                tc.layoutParams = LinearLayout.LayoutParams(
-                    dp(96),
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                )
-                for (i in 0 until tc.childCount) {
-                    tc.getChildAt(i).layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ).apply { bottomMargin = dp(6) }
-                }
+            // 1.7.477：工具行在列表里，只保证横排等分宽度（布局参数由列表统一给）
+            tc.orientation = LinearLayout.HORIZONTAL
+            for (i in 0 until tc.childCount) {
+                tc.getChildAt(i).layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    dp(64),
+                    1f,
+                ).apply { marginEnd = dp(6) }
             }
         }
         // 日志区降为次要：竖屏取最小高度（只露一行），宽屏按比例放大，

@@ -40,6 +40,7 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
@@ -79,8 +80,33 @@ class TestConsoleActivity : Activity() {
     private val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
     private val fmtSec = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
-    /** 单线程执行：测试消息按顺序处理，和真实引擎一致（不并发） */
-    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "test-console").apply { isDaemon = true } }
+    /**
+     * 多对话发送：每个会话一条执行线程（同会话严格按顺序，不同会话互不阻塞）。
+     * 旧版是全局单线程，会话 A 还在处理时在会话 B 发送只能排队等，等于不能多对话同时发。
+     * 语义与真实引擎一致：同一会话串行保证回复顺序，跨会话并行。
+     */
+    private val sendPools = java.util.concurrent.ConcurrentHashMap<String, ExecutorService>()
+
+    /** 正在处理中的会话（思考提示按会话统计，而不是全局一个开关） */
+    private val pendingConvs = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun poolFor(convKey: String): ExecutorService = sendPools.computeIfAbsent(convKey) { key ->
+        Executors.newSingleThreadExecutor { r -> Thread(r, "test-console-$key").apply { isDaemon = true } }
+    }
+
+    /** 同步「机器人正在思考…」提示：没有处理中的会话就隐藏 */
+    private fun syncThinking() {
+        if (pendingConvs.isEmpty()) {
+            tvThinking.visibility = View.GONE
+        } else {
+            tvThinking.visibility = View.VISIBLE
+            tvThinking.text = if (pendingConvs.size == 1) {
+                "机器人正在思考…"
+            } else {
+                "机器人正在思考…（${pendingConvs.size} 个会话处理中）"
+            }
+        }
+    }
 
     private val convs = mutableListOf<Conv>()
     private var current: Conv? = null
@@ -218,7 +244,13 @@ class TestConsoleActivity : Activity() {
         asyncFallback = null
         engine.removeTestReplyListener(replyListener)
         engine.removeTestThoughtListener(thoughtListener)
-        worker.shutdownNow()
+        for (p in sendPools.values) {
+            try {
+                p.shutdownNow()
+            } catch (_: Exception) {
+            }
+        }
+        sendPools.clear()
         // 清掉 120s 超时等所有待执行回调，避免退出后仍持有页面引用
         handler.removeCallbacksAndMessages(null)
     }
@@ -858,6 +890,13 @@ class TestConsoleActivity : Activity() {
 
     private fun deleteConv(target: Conv) {
         convs.remove(target)
+        pendingConvs.remove(target.key)
+        sendPools.remove(target.key)?.let {
+            try {
+                it.shutdownNow()
+            } catch (_: Exception) {
+            }
+        }
         if (current === target) {
             current = null
             quoted = null
@@ -1005,7 +1044,8 @@ class TestConsoleActivity : Activity() {
         val c = convs.firstOrNull { it.key == convKey } ?: return
         c.messages.add(Msg("bot", text, System.currentTimeMillis(), "test_async_" + System.currentTimeMillis()))
         if (current === c) renderChat()
-        tvThinking.visibility = View.GONE
+        // 有别的会话还在处理就不能隐藏提示
+        syncThinking()
     }
 
     /** 按 uri 形态开流：content://（选图）/ file:// / 本地绝对路径（TempMedia 语音图片）；远程图不在此下载 */
@@ -1170,8 +1210,9 @@ class TestConsoleActivity : Activity() {
             image = imgUri?.toString(),
         )
         c.messages.add(userMsg)
-        tvThinking.visibility = View.VISIBLE
-        tvThinking.text = "机器人正在思考…"
+        val convKey = c.key
+        pendingConvs.add(convKey)
+        syncThinking()
         renderChat()
 
         val event = QqMessageEvent(
@@ -1201,13 +1242,17 @@ class TestConsoleActivity : Activity() {
             c.messages.add(Msg("sys", "群聊仅@回复已开启：这条没@机器人也没引用，机器人只接收、不回复（会进知识库/内心思考）", System.currentTimeMillis()))
         }
 
-        val future = worker.submit {
+        // 多对话发送：按会话投递到各自的线程，不同会话互不阻塞
+        val future = poolFor(convKey).submit {
             try {
                 engine.submitTestMessage(event)
             } catch (e: Exception) {
                 Logs.err("[测试] 处理异常：${e.javaClass.simpleName}: ${e.message}")
             } finally {
-                handler.post { tvThinking.visibility = View.GONE }
+                handler.post {
+                    pendingConvs.remove(convKey)
+                    syncThinking()
+                }
             }
         }
         // 1.7.430：超时从 120s 放宽到 600s——插件下载大本子/打包本来就超过两分钟，
@@ -1216,14 +1261,19 @@ class TestConsoleActivity : Activity() {
             if (!future.isDone) {
                 future.cancel(true)
                 Logs.warn("[测试] 消息处理超时（600s），已取消")
-                handler.post { tvThinking.visibility = View.GONE }
+                handler.post {
+                    pendingConvs.remove(convKey)
+                    syncThinking()
+                }
             }
         }, 600_000)
     }
 
     /** 引擎产生回复 → 落到对应会话的气泡里（按 convKey 匹配，避免串会话） */
     private fun onBotReply(convKey: String, text: String) {
-        tvThinking.visibility = View.GONE
+        // 只结束「这个会话」的思考提示，其它会话可能还在处理中
+        pendingConvs.remove(convKey)
+        syncThinking()
         val c = convs.firstOrNull { it.key == convKey }
         if (c == null) {
             Logs.warn("[测试] 收到回复但找不到会话：$convKey")
