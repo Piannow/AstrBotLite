@@ -484,9 +484,10 @@ object Netdisk {
                     val t = wsToken()
                         ?: return "获取文叔叔访问令牌失败（接口可能已变更，稍后再试）"
                     s.token = t
-                    val info = wsMgr(s, t)
+                    val parent = wsMgr(s, t)
                         ?: return "文叔叔：${s.qkBase.ifBlank { "链接已失效或提取码错误" }}"
-                    s.dirId = info
+                    // ufile/list 的 pid 是父目录（分享根节点是 "0"）；mgrtask 返回的 ufileid 是分享文件本身
+                    s.dirId = parent
                 }
                 "123" -> {
                     val key = Regex("""/s/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1)
@@ -1345,7 +1346,7 @@ object Netdisk {
         val ufileid = data.optString("ufileid").ifBlank { return null.also { s.qkBase = "响应缺少文件ID" } }
         // 文叔叔列表接口的 bid 参数要用 boxid（不是 tid）
         s.wsBox = data.optString("boxid").ifBlank { ufileid }
-        return ufileid
+        return "0"
     }
 
     /** 文叔叔目录列表：/ap/ufile/list（pid=父目录ID） */
