@@ -510,6 +510,10 @@ object Netdisk {
         }
         val um = Regex("""(https?://\S+)""").find(a)
         val url = um?.groupValues?.get(1)?.trimEnd('，', ',', '。')
+        // 链接自带提取码（?pwd=xxxx / &pwd=xxxx）：参照主流解析器（YunX / netdisk-fast-download）自动识别
+        if (pwd == null && url != null) {
+            pwd = Regex("""[?&]pwd=([A-Za-z0-9]{4,8})""").find(url)?.groupValues?.get(1)
+        }
         when (pwd?.lowercase()) {
             "true", "false", "null", "none" -> {
                 Logs.warn("网盘 parseInit: 密码解析到非法值 \"$pwd\"，视为无密码（原始参数: ${arg.take(80)}）")
