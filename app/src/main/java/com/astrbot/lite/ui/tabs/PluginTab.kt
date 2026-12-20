@@ -1686,7 +1686,19 @@ class PluginTab(private val act: Activity) : LinearLayout(act) {
     }
 
     private fun showNetdiskLogin() {
-        act.startActivity(Intent(act, NetdiskLoginActivity::class.java))
+        val ids = NetdiskLoginActivity.PLATFORMS.keys.toList()
+        val names = ids.map { NetdiskLoginActivity.PLATFORMS[it]?.first ?: it }.toTypedArray()
+        AlertDialog.Builder(context)
+            .setTitle("选择要登录的网盘")
+            .setItems(names) { _, which ->
+                val id = ids[which]
+                act.startActivity(
+                    Intent(act, NetdiskLoginActivity::class.java)
+                        .putExtra(NetdiskLoginActivity.EXTRA_PLATFORM, id)
+                )
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     /** 1.7.483：查看各网盘当前 cookie（完整显示，逐条一键复制） */
