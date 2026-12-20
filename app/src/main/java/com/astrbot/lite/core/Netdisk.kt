@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
 
 /**
  * 网盘助手：把分享链接列出目录、进子目录、取下载直链。
- * 走各网盘的「公开分享接口」，无需登录。支持：123网盘、夸克网盘、UC网盘。
+ * 走各网盘的「公开分享接口」，无需登录。支持：123网盘、夸克网盘、UC网盘、文叔叔。
  * 触发：网盘:http... 密码:xxx（密码可选） → 打开<文件夹> → 选择<文件>（信息+直链）
  *
  * v1.0.40 优化（参考 LinkSwift 1.1.3）：
@@ -299,6 +299,9 @@ object Netdisk {
         var searchKeyword: String = ""
         var searchHits: List<IndexedValue<NFile>> = emptyList()
         var searchPage: Int = 0
+
+        /** 文叔叔的 boxid（/ap/task/mgrtask 的 data.boxid；列表接口的 bid 参数要用） */
+        var wsBox: String = ""
     }
 
     /** 全网搜索结果条目（来自 PanSou 兼容搜索接口） */
@@ -469,11 +472,22 @@ object Netdisk {
         val (url, pwd) = parseInit(arg)
         if (url == null) return help()
         val platform = detectPlatform(url)
-            ?: return "暂不支持该网盘（当前支持：123网盘 / 夸克网盘 / UC网盘）"
+            ?: return "暂不支持该网盘（当前支持：123网盘 / 夸克网盘 / UC网盘 / 文叔叔）"
         return try {
             val s = Session(url, pwd, platform, "")
             seedCookies(platform, cookieOf(platform))
             when (platform) {
+                "ws" -> {
+                    val tid = Regex("""/f/([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1)
+                        ?: return "无法从链接解析分享ID（应为 wenshushu.cn/f/xxx 格式）"
+                    s.shareId = tid
+                    val t = wsToken()
+                        ?: return "获取文叔叔访问令牌失败（接口可能已变更，稍后再试）"
+                    s.token = t
+                    val info = wsMgr(s, t)
+                        ?: return "文叔叔：${s.qkBase.ifBlank { "链接已失效或提取码错误" }}"
+                    s.dirId = info
+                }
                 "123" -> {
                     val key = Regex("""/s/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1)
                         ?: return "无法从链接解析分享Key（应为 123pan.com/s/xxx 格式）"
@@ -533,6 +547,8 @@ object Netdisk {
             url.contains("123952") -> "123"
         url.contains("quark.cn") -> "quark"
         url.contains("uc.cn") -> "uc"
+        // 1.7.488：文叔叔（免登录临时分享，wenshushu.cn/f/xxx，也有 wss.cn 短链）
+        url.contains("wenshushu.cn") || url.contains("wss.cn") -> "ws"
         else -> null
     }
 
@@ -646,8 +662,8 @@ object Netdisk {
         append("5. % / 回退 / 返回 —— 返回上级目录\n")
         append("6. 搜索 关键词 / 搜 关键词 / 找 关键词 —— 全网搜夸克/UC/123公开分享（不支持盘内搜索）\n")
         append("7. 翻页：发「找」「搜索」下一页 ·「上一页」上一页 ·「搜索 N」跳第 N 页（第 X/Y 页显示在列表头部）\n")
-        append("8. 无需登录即可取直链：123网盘（不限大小）；夸克/UC 可先「登录」提升成功率\n")
-        append("支持：123网盘 / 夸克网盘 / UC网盘")
+        append("8. 无需登录即可取直链：123网盘（不限大小）；夸克/UC 可先「登录」提升成功率；文叔叔免登录直链\n")
+        append("支持：123网盘 / 夸克网盘 / UC网盘 / 文叔叔")
     }
 
     private fun goBack(sessionKey: String): String {
@@ -838,6 +854,16 @@ object Netdisk {
         return try {
             seedCookies(platform, cookieOf(platform))
             when (platform) {
+                "ws" -> {
+                    // 文叔叔：匿名 token → mgrtask（校验密码/有效期）；不落会话
+                    val tid = Regex("""/f/([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1)
+                        ?: return "链接格式异常"
+                    val t = wsToken() ?: return "令牌获取失败"
+                    val s = Session(url, pwd, platform, "")
+                    s.shareId = tid
+                    if (wsMgr(s, t) == null) return "已失效或密码不符"
+                    null
+                }
                 "123" -> {
                     val key = Regex("""/s/([A-Za-z0-9_-]+)""").find(url)?.groupValues?.get(1)
                         ?: return "链接格式异常"
@@ -1237,6 +1263,153 @@ object Netdisk {
         }
     }
 
+    // ---------------- 文叔叔（wenshushu.cn，免登录临时分享） ----------------
+    // 协议（2026-12 实测）：匿名 token → mgrtask（tid + 密码）→ ufile/list → dl/sign
+    // 所有接口都是 POST JSON，鉴权走 X-Token 头；无需 cookie / 登录
+    private const val WS_API = "https://www.wenshushu.cn"
+    private const val WS_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+
+    /** 匿名访问令牌（全局缓存，5 分钟刷新一次；X-Token: wss:xxxx） */
+    @Volatile
+    private var wsTok = ""
+
+    private fun wsToken(): String? {
+        val now = System.currentTimeMillis()
+        if (wsTok.isNotBlank() && now - wsTokTs < 5 * 60 * 1000L) return wsTok
+        for (attempt in 0..1) {
+            try {
+                val (code, text) = wsPost("/ap/login/anonymous", JSONObject().put("dev_info", "{}"), "")
+                if (code == 200) {
+                    val tk = JSONObject(text).optJSONObject("data")?.optString("token").orEmpty()
+                    if (tk.isNotBlank()) {
+                        wsTok = tk
+                        wsTokTs = now
+                        return tk
+                    }
+                }
+                Logs.err("文叔叔 token 获取失败 HTTP $code: ${text.take(120)}")
+                if (code == 401 || code == 403) break
+            } catch (e: Exception) {
+                Logs.err("文叔叔 token 异常: ${e.message}")
+            }
+        }
+        return null
+    }
+
+    @Volatile
+    private var wsTokTs = 0L
+
+    /** 文叔叔 JSON POST：统一带 X-Token / Origin / Referer / JSON Content-Type。返回 (HTTP 码, 响应体) */
+    private fun wsPost(path: String, body: JSONObject, token: String): Pair<Int, String> {
+        val b = Request.Builder()
+            .url(WS_API + path)
+            .header("Content-Type", "application/json")
+            .header("Accept", "*/*")
+            .header("User-Agent", WS_UA)
+            .header("Origin", WS_API)
+            .header("Referer", "$WS_API/")
+        if (token.isNotBlank()) b.header("X-Token", token)
+        val resp = http.newCall(b.post(RequestBody.create(json, body.toString())).build()).execute()
+        return resp.code to (resp.body?.string().orEmpty())
+    }
+
+    /**
+     * 调 /ap/task/mgrtask 建立分享会话。
+     * 成功返回 ufileid（文件列表的 pid）；失败返回 null，失败原因写入 s.qkBase（临时复用，不跨平台冲突）。
+     */
+    private fun wsMgr(s: Session, token: String): String? {
+        val body = JSONObject().put("tid", s.shareId)
+        if (!s.password.isNullOrBlank()) body.put("password", s.password)
+        val (code, text) = wsPost("/ap/task/mgrtask", body, token)
+        if (code != 200) {
+            s.qkBase = "HTTP $code"
+            Logs.err("文叔叔 mgrtask HTTP $code: ${text.take(160)}")
+            return null
+        }
+        val o = try {
+            JSONObject(text)
+        } catch (_: Exception) {
+            s.qkBase = "返回异常"
+            return null
+        }
+        val biz = o.optInt("code", -1)
+        if (biz != 0) {
+            // 文叔叔错误码：常见 -1 一般性错误 / 提取码错误；直接把 message 透出
+            val msg = o.optString("message").ifBlank { "错误码 $biz" }
+            s.qkBase = msg
+            Logs.err("文叔叔 mgrtask 业务失败: $text".take(200))
+            return null
+        }
+        val data = o.optJSONObject("data") ?: return null.also { s.qkBase = "响应缺少 data" }
+        val ufileid = data.optString("ufileid").ifBlank { return null.also { s.qkBase = "响应缺少文件ID" } }
+        // 文叔叔列表接口的 bid 参数要用 boxid（不是 tid）
+        s.wsBox = data.optString("boxid").ifBlank { ufileid }
+        return ufileid
+    }
+
+    /** 文叔叔目录列表：/ap/ufile/list（pid=父目录ID） */
+    private fun wsList(s: Session, pid: String, limit: Int): List<NFile> {
+        val token = s.token.ifBlank { wsToken() ?: throw Exception("文叔叔令牌获取失败") }
+        val body = JSONObject()
+            .put("start", 0)
+            .put("sort", JSONObject().put("name", "asc"))
+            .put("bid", s.wsBox)
+            .put("pid", pid)
+            .put("type", 1)
+            .put("options", JSONObject().put("uploader", "true"))
+            .put("size", 50)
+        val (code, text) = wsPost("/ap/ufile/list", body, token)
+        if (code != 200) throw Exception("HTTP $code")
+        val o = JSONObject(text)
+        if (o.optInt("code", -1) != 0) throw Exception("文叔叔 ${o.optString("message", "列表错误")}")
+        val arr = o.optJSONObject("data")?.optJSONArray("fileList") ?: JSONArray()
+        Logs.info("文叔叔列表 pid=$pid 原始 ${arr.length()} 项：${text.take(300)}")
+        val out = mutableListOf<NFile>()
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val name = it.optString("fname", it.optString("name", "未命名"))
+            val fid = it.optString("fid", it.optString("ufileid", ""))
+            if (fid.isBlank()) continue
+            out.add(
+                NFile(
+                    name = name,
+                    id = fid,
+                    isFolder = false,
+                    size = it.optLong("fsize", it.optLong("size", 0)),
+                ),
+            )
+        }
+        return out
+    }
+
+    /** 文叔叔取直链：/ap/dl/sign（ufileid → data.url，URL 编码，空串=文件已失效） */
+    private fun wsDownload(s: Session, f: NFile): LinkResult {
+        val token = s.token.ifBlank { wsToken() ?: return LinkResult(null, "文叔叔令牌获取失败") }
+        val body = JSONObject()
+            .put("consumeCode", 0)
+            .put("type", 1)
+            .put("ufileid", f.id)
+        return try {
+            val (code, text) = wsPost("/ap/dl/sign", body, token)
+            if (code != 200) return LinkResult(null, "HTTP $code")
+            val o = JSONObject(text)
+            if (o.optInt("code", -1) != 0) {
+                return LinkResult(null, "文叔叔 ${o.optString("message", "取链失败")}")
+            }
+            val raw = o.optJSONObject("data")?.optString("url").orEmpty()
+            if (raw.isBlank()) return LinkResult(null, "文件已失效（文叔叔临时分享过期后会清空直链）")
+            val url = try {
+                URLDecoder.decode(raw, "UTF-8")
+            } catch (_: Exception) {
+                raw
+            }
+            if (url.startsWith("http")) LinkResult(url, null) else LinkResult(null, "文叔叔未返回有效直链")
+        } catch (e: Exception) {
+            LinkResult(null, e.message)
+        }
+    }
+
     // ---------------- 夸克 / UC 网盘（同一套 clouddrive 后端） ----------------
     private class QkConf(val base: String, val origin: String, val pr: String, val ua: String)
 
@@ -1542,6 +1715,7 @@ object Netdisk {
             when (s.platform) {
                 "123" -> p123List(s, s.dirId, limit)
                 "quark", "uc" -> qkList(s, s.dirId, limit)
+                "ws" -> wsList(s, s.dirId, limit)
                 else -> throw Exception("暂不支持的平台")
             }
         }
@@ -1550,6 +1724,7 @@ object Netdisk {
     private fun downloadUrl(s: Session, f: NFile): LinkResult = when (s.platform) {
         "123" -> p123Download(s, f)
         "quark", "uc" -> qkDownload(s, f)
+        "ws" -> wsDownload(s, f)
         else -> LinkResult(null, "暂不支持的平台")
     }
 
@@ -1557,6 +1732,7 @@ object Netdisk {
         "123" -> "123网盘"
         "quark" -> "夸克网盘"
         "uc" -> "UC网盘"
+        "ws" -> "文叔叔"
         else -> p
     }
 
@@ -1596,6 +1772,7 @@ object Netdisk {
                 "https://drive.uc.cn/",
             )
             "123" -> looksLoggedIn(platform, cookie)
+            "ws" -> true // 文叔叔免登录，无 cookie 概念
             else -> null
         }
     }
