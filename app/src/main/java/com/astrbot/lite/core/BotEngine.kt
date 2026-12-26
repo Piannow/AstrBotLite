@@ -1382,9 +1382,10 @@ class BotEngine(private val ctx: Context, private val accountId: String = "") {
         client?.sendVoice(ev.kind, ev.openid, audio)
     }
 
-    /** TTS 语音回复插件是否开启 */
+    /** TTS 是否启用：tts 插件开启，或 TTS 引擎已配置（1.7.490 起 irodori 自部署引擎无需插件） */
     private fun ttsOn(): Boolean = try {
-        PluginManager.installed("tts")?.enabled == true
+        (PluginManager.installed("tts")?.enabled == true) ||
+            (Config.ttsEngine == "irodori" && Config.ttsIrodoriUrl.isNotBlank())
     } catch (_: Exception) {
         false
     }
