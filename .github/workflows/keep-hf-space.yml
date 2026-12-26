@@ -1,0 +1,27 @@
+# AstrBotLite 日语 TTS Space 保活（GitHub Actions 定时触发）
+# 每天两次 GET 你的 Space 首页，防止免费 CPU Space 因 48 小时无人访问而休眠。
+#
+# 启用步骤：
+#   1. 把本仓库推到你的 GitHub（或直接用 AstrBotLite 仓库）
+#   2. GitHub 仓库页 → Settings → Secrets and variables → Actions → New repository secret
+#        Name: SPACE_URL   Value: https://你的用户名-astrbot-tts.hf.space
+#   3. 完成。Actions 会按下面的 cron 自动跑（GitHub 邮箱注册即可，无需其他）
+
+name: keep-hf-space-alive
+on:
+  schedule:
+    - cron: "17 1 * * *"   # 每天 09:17 北京时间
+    - cron: "37 13 * * *"  # 每天 21:37 北京时间
+  workflow_dispatch: {}     # 支持手动点一下立即测试
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Space
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 "$SPACE_URL")
+          echo "HTTP $code"
+          test "$code" = "200"
+        env:
+          SPACE_URL: ${{ secrets.SPACE_URL }}
