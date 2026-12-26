@@ -8,9 +8,11 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * 在线 TTS 引擎（OpenAI 兼容 /audio/speech）：
- * 支持 OpenAI、硅基流动、火山等提供 OpenAI 兼容 TTS 接口的服务。
- * 参数来自内置 tts 插件配置（baseUrl / apiKey / voice / model）。
+ * TTS 引擎（1.7.489 起双引擎）：
+ * - "openai"：OpenAI 兼容 /audio/speech（硅基流动、火山等），配置在 tts 插件里
+ * - "irodori"：Irodori-TTS 云端（纯日语，支持自训音色），App 只调 HTTP：
+ *   POST {base}/tts {"text","voice_id","style_caption"} → 直接返回 mp3 字节
+ *   （服务端负责 Irodori 推理 + wav→mp3 转码，部署脚本见项目 docs）
  */
 object TTSEngine {
     private val json = "application/json; charset=utf-8".toMediaType()
@@ -18,6 +20,13 @@ object TTSEngine {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .callTimeout(70, TimeUnit.SECONDS)
+        .build()
+
+    /** Irodori 推理较慢（首次加载 + 采样），用独立长超时 client */
+    private val irodoriHttp = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(300, TimeUnit.SECONDS)
+        .callTimeout(330, TimeUnit.SECONDS)
         .build()
 
     data class TtsConfig(
@@ -50,10 +59,15 @@ object TTSEngine {
         )
     }
 
-    /** 文本合成语音，返回 mp3 字节；失败返回 null */
+    /** 文本合成语音，返回 mp3 字节；失败返回 null。按 Config.ttsEngine 分发 */
     fun synth(text: String, cfg: TtsConfig = config()): ByteArray? {
         val clean = text.trim()
         if (clean.isBlank()) return null
+        return if (Config.ttsEngine == "irodori") irodoriSynth(clean) else openaiSynth(clean, cfg)
+    }
+
+    /** OpenAI 兼容在线合成（原 1.7.x 逻辑） */
+    private fun openaiSynth(clean: String, cfg: TtsConfig): ByteArray? {
         if (!cfg.valid) {
             Logs.warn("[TTS] 未配置 TTS 服务（需在 tts 插件配置中填 baseUrl / apiKey）")
             return null
@@ -79,6 +93,43 @@ object TTSEngine {
             resp.body?.bytes()
         } catch (e: Exception) {
             Logs.warn("[TTS] 合成异常: ${e.message}")
+            null
+        }
+    }
+
+    /** Irodori-TTS 云端合成：单请求同步返回 mp3（服务端内部做完推理+转码） */
+    private fun irodoriSynth(clean: String): ByteArray? {
+        val base = Config.ttsIrodoriUrl.trim().trimEnd('/')
+        if (base.isBlank()) {
+            Logs.warn("[TTS-Irodori] 未配置服务地址（设置 → TTS 引擎 → Irodori）")
+            return null
+        }
+        return try {
+            val body = JSONObject().put("text", clean)
+            val voice = Config.ttsIrodoriVoice.trim()
+            if (voice.isNotBlank()) body.put("voice_id", voice)
+            val style = Config.ttsIrodoriStyle.trim()
+            if (style.isNotBlank()) body.put("style_caption", style)
+            val req = Request.Builder()
+                .url("$base/tts")
+                .header("Content-Type", "application/json")
+                .post(RequestBody.create(json, body.toString()))
+                .build()
+            val resp = irodoriHttp.newCall(req).execute()
+            if (!resp.isSuccessful) {
+                val err = resp.body?.string().orEmpty().take(160)
+                Logs.warn("[TTS-Irodori] HTTP ${resp.code}: $err")
+                return null
+            }
+            val bytes = resp.body?.bytes()
+            if (bytes == null || bytes.size < 100) {
+                Logs.warn("[TTS-Irodori] 响应过小（${bytes?.size ?: 0}B），疑似错误响应")
+                return null
+            }
+            Logs.info("[TTS-Irodori] 合成成功 ${bytes.size}B")
+            bytes
+        } catch (e: Exception) {
+            Logs.warn("[TTS-Irodori] 合成异常: ${e.message}")
             null
         }
     }

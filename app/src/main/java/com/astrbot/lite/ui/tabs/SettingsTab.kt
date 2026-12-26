@@ -42,6 +42,7 @@ import com.astrbot.lite.ui.KnowledgeActivity
 import com.astrbot.lite.ui.LogViewActivity
 import com.astrbot.lite.ui.ScreenUtil
 import com.astrbot.lite.ui.TestConsoleActivity
+import okhttp3.MediaType.Companion.toMediaType
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,6 +104,7 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         const val ICON_PEOPLE = 3
         const val ICON_UPLOAD = 4
         const val ICON_DOWNLOAD = 5
+        const val ICON_MIC = 6
 
         fun handleImportConfigResult(ctx: Context, result: Int, data: Intent?) {
             if (result != Activity.RESULT_OK) return
@@ -209,6 +211,7 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
             act.startActivity(Intent(act, TestConsoleActivity::class.java))
         }
         addToolBtn(toolCol, "知识库模型", ICON_CHIP) { showEmbeddingConfigDialog() }
+        addToolBtn(toolCol, "TTS引擎", ICON_MIC) { showTtsEngineDialog() }
         addToolBtn(toolCol, "名单管理", ICON_PEOPLE) { toggleListSection() }
         addToolBtn(toolCol, "导出配置", ICON_UPLOAD) { shareConfig() }
         addToolBtn(toolCol, "导入配置", ICON_DOWNLOAD) { importConfig() }
@@ -664,6 +667,160 @@ class SettingsTab(private val act: Activity) : LinearLayout(act) {
         dlg.show()
     }
 
+    /** 1.7.489：TTS 引擎选择与 Irodori 云端配置（纯日语，配合 AI Studio 部署脚本） */
+    private fun showTtsEngineDialog() {
+        val engines = arrayOf("openai" to "OpenAI 兼容在线 TTS", "irodori" to "Irodori-TTS 云端（纯日语）")
+        val curEngine = Config.ttsEngine
+
+        val rbOpen = android.widget.RadioButton(context).apply {
+            text = engines[0].second
+            textSize = 13f
+            isChecked = curEngine != "irodori"
+        }
+        val rbIro = android.widget.RadioButton(context).apply {
+            text = engines[1].second
+            textSize = 13f
+            isChecked = curEngine == "irodori"
+        }
+        rbOpen.setOnClickListener { rbOpen.isChecked = true; rbIro.isChecked = false }
+        rbIro.setOnClickListener { rbIro.isChecked = true; rbOpen.isChecked = false }
+
+        val etUrl = EditText(context).apply {
+            hint = "https://xxxx.trycloudflare.com"
+            setText(Config.ttsIrodoriUrl)
+            textSize = 13f
+            inputType = 16
+        }
+        val etVoice = EditText(context).apply {
+            hint = "留空=服务端默认；训练音色填其 voice id"
+            setText(Config.ttsIrodoriVoice)
+            textSize = 13f
+        }
+        val etStyle = EditText(context).apply {
+            hint = "风格描述（可选），如：静かに、優しく"
+            setText(Config.ttsIrodoriStyle)
+            textSize = 13f
+        }
+        val tvResult = TextView(context).apply {
+            textSize = 11f
+            setTextColor(color(R.color.textSub))
+            setPadding(0, dp(8), 0, 0)
+        }
+
+        val col = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        col.addView(rbOpen)
+        col.addView(rbIro)
+        col.addView(
+            TextView(context).apply {
+                text = "Irodori 服务地址（公网，cloudflared 隧道或服务器 IP）"
+                textSize = 12f
+                setPadding(0, dp(10), 0, dp(2))
+            },
+        )
+        col.addView(etUrl)
+        col.addView(
+            TextView(context).apply {
+                text = "音色 voice_id"
+                textSize = 12f
+                setPadding(0, dp(8), 0, dp(2))
+            },
+        )
+        col.addView(etVoice)
+        col.addView(
+            TextView(context).apply {
+                text = "风格 style_caption"
+                textSize = 12f
+                setPadding(0, dp(8), 0, dp(2))
+            },
+        )
+        col.addView(etStyle)
+        col.addView(tvResult)
+        col.addView(
+            TextView(context).apply {
+                text = "提示：Irodori 引擎走自部署服务端（POST /tts 直接返回 mp3），需 tts 插件开启才会转语音。服务端部署脚本见项目发布页。"
+                textSize = 10f
+                setTextColor(color(R.color.textSub))
+                setPadding(0, dp(8), 0, 0)
+            },
+        )
+
+        val dlg = AlertDialog.Builder(act)
+            .setTitle("TTS 引擎")
+            .setView(col)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("测试", null)
+            .create()
+        dlg.setOnShowListener {
+            com.astrbot.lite.ui.ScreenUtil.fitDialogWindow(dlg, act)
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+                isFocusable = true; isFocusableInTouchMode = true; stateListAnimator = null; DpadFocus.highlight(this)
+            }
+            dlg.getButton(AlertDialog.BUTTON_NEGATIVE)?.apply {
+                isFocusable = true; isFocusableInTouchMode = true; stateListAnimator = null; DpadFocus.highlight(this)
+            }
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+                isFocusable = true; isFocusableInTouchMode = true; stateListAnimator = null; DpadFocus.highlight(this)
+            }
+            etUrl.isFocusable = true; etUrl.isFocusableInTouchMode = true
+            etVoice.isFocusable = true; etVoice.isFocusableInTouchMode = true
+            etStyle.isFocusable = true; etStyle.isFocusableInTouchMode = true
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                Config.ttsEngine = if (rbIro.isChecked) "irodori" else "openai"
+                Config.ttsIrodoriUrl = etUrl.text.toString().trim()
+                Config.ttsIrodoriVoice = etVoice.text.toString().trim()
+                Config.ttsIrodoriStyle = etStyle.text.toString().trim()
+                toast("TTS 引擎已保存")
+                dlg.dismiss()
+            }
+            dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val base = etUrl.text.toString().trim()
+                if (base.isBlank()) {
+                    tvResult.text = "请先填 Irodori 服务地址"
+                    return@setOnClickListener
+                }
+                tvResult.text = "正在测试（首次加载模型可能较慢）..."
+                Thread({
+                    try {
+                        val body = org.json.JSONObject().put("text", "こんにちは、テストです。")
+                        val voice = etVoice.text.toString().trim()
+                        if (voice.isNotBlank()) body.put("voice_id", voice)
+                        val style = etStyle.text.toString().trim()
+                        if (style.isNotBlank()) body.put("style_caption", style)
+                        val req = okhttp3.Request.Builder()
+                            .url(base.trimEnd('/') + "/tts")
+                            .header("Content-Type", "application/json")
+                            .post(
+                                okhttp3.RequestBody.create(
+                                    "application/json; charset=utf-8".toMediaType(),
+                                    body.toString(),
+                                ),
+                            )
+                            .build()
+                        val resp = okhttp3.OkHttpClient.Builder()
+                            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                            .readTimeout(300, java.util.concurrent.TimeUnit.SECONDS)
+                            .build().newCall(req).execute()
+                        val bytes = try { resp.body?.bytes() } catch (_: Exception) { null }
+                        act.runOnUiThread {
+                            if (resp.isSuccessful && bytes != null && bytes.size > 100) {
+                                tvResult.text = "成功：返回 ${bytes.size / 1024}KB 音频"
+                            } else {
+                                tvResult.text = "失败 HTTP ${resp.code}（看日志）"
+                            }
+                        }
+                    } catch (e: Exception) {
+                        act.runOnUiThread { tvResult.text = "错误：${e.message}" }
+                    }
+                }, "tts-test").apply { isDaemon = true }.start()
+            }
+        }
+        dlg.show()
+    }
+
     private fun refreshListToggle() {
         val isWhite = listMode == "white"
         rowWhitelist.visibility = if (isWhite) View.VISIBLE else View.GONE
@@ -904,7 +1061,20 @@ private class ToolIconView(ctx: Context, private val kind: Int) : View(ctx) {
             SettingsTab.ICON_PEOPLE -> drawPeople(canvas, w, h)
             SettingsTab.ICON_UPLOAD -> drawArrowTray(canvas, w, h, up = true)
             SettingsTab.ICON_DOWNLOAD -> drawArrowTray(canvas, w, h, up = false)
+            SettingsTab.ICON_MIC -> drawMic(canvas, w, h)
         }
+    }
+
+    /** TTS 引擎：麦克风（拾音头 + 支架） */
+    private fun drawMic(c: Canvas, w: Float, h: Float) {
+        c.drawRoundRect(RectF(w * 0.40f, h * 0.12f, w * 0.60f, h * 0.52f), w * 0.10f, w * 0.10f, stroke)
+        c.drawRoundRect(RectF(w * 0.46f, h * 0.24f, w * 0.54f, h * 0.42f), w * 0.03f, w * 0.03f, solid)
+        p.reset()
+        p.moveTo(w * 0.30f, h * 0.42f)
+        p.arcTo(RectF(w * 0.30f, h * 0.26f, w * 0.70f, h * 0.66f), 180f, 180f)
+        c.drawPath(p, stroke)
+        c.drawLine(w * 0.50f, h * 0.66f, w * 0.50f, h * 0.80f, stroke)
+        c.drawLine(w * 0.38f, h * 0.80f, w * 0.62f, h * 0.80f, stroke)
     }
 
     /** 知识库：书本（封面 + 书脊 + 两行字） */

@@ -200,6 +200,27 @@ object Config {
         get() = sp.getBoolean("thought_enabled", false)
         set(v) = sp.edit().putBoolean("thought_enabled", v).apply()
 
+    // ---------- 1.7.489 日语 TTS 引擎 ----------
+    /** TTS 引擎："openai"（OpenAI 兼容在线，默认）| "irodori"（Irodori-TTS 云端，纯日语） */
+    var ttsEngine: String
+        get() = sp.getString("tts_engine", "openai") ?: "openai"
+        set(v) = sp.edit().putString("tts_engine", v).apply()
+
+    /** Irodori-TTS 云服务地址（含 http://，如 https://xxx.trycloudflare.com） */
+    var ttsIrodoriUrl: String
+        get() = sp.getString("tts_irodori_url", "") ?: ""
+        set(v) = sp.edit().putString("tts_irodori_url", v).apply()
+
+    /** Irodori 音色 id（base 模型用 "base"，训练音色用 list_voices 返回的 id）；留空走服务端默认 */
+    var ttsIrodoriVoice: String
+        get() = sp.getString("tts_irodori_voice", "") ?: ""
+        set(v) = sp.edit().putString("tts_irodori_voice", v).apply()
+
+    /** Irodori 风格描述（style_caption，如「静かに、少しだけ照れながら」）；可选 */
+    var ttsIrodoriStyle: String
+        get() = sp.getString("tts_irodori_style", "") ?: ""
+        set(v) = sp.edit().putString("tts_irodori_style", v).apply()
+
     /** 是否已配置 QQ 接入：旧版全局字段、或账号列表已有记录（不要求 secret 完整，账号页可继续补） */
     fun isQqConfigured(): Boolean = (qqAppId.isNotBlank() && qqSecret.isNotBlank()) || AccountManager.loadAll().isNotEmpty()
 
